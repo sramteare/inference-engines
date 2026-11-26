@@ -35,7 +35,7 @@ The test servers for the `parallel: 3` rows ran on port 8010 with the live confi
 - **For three sessions, `split` over both cards gives what one card gives.** At 2k it reached 372 against 349 (+7%); at 50k, 326 for both.
 - **Two servers reach about the sum of each alone:** 546 against 290 + 235, and 513 against 283 + 232.
 - **With two sessions at 50k, `split` is slower than one card: 188 against 267.** While one session reads its prompt, the other's decode waits, as in the 0.5.7 run.
-- **One session ran 3–9% faster on `split` than on one card.** It did in the 0.5.7 run too; I haven't looked into why.
+- **One session ran faster on `split` than on one card, by 9% at 2k (258 against 236) and 1% at 50k (240 against 238).** The 0.5.7 run showed 6–8%; I haven't looked into why.
 - **Agreement with the earlier runs:**
   - These numbers agree with 0.5.6 and the 0.5.7 test build within run-to-run noise. For example, one session was 225–260 on 0.5.6.
   - Main's two-server totals are a little lower than 0.5.6's (546 / 513 against 556.5 / 538).
