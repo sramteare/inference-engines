@@ -795,6 +795,39 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             self.assertEqual(gpu, want, value)
             self.assertIs(type(gpu), str, value)
 
+    def test_qwen_parallel_default(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        model = self.dry_run_config("qwen")["models"][0]
+        self.assertEqual(model["kv"], "fp16")
+        self.assertNotIn("parallel", model)
+        self.assertNotIn("slot-full-context", model)
+
+    def test_qwen_parallel_two(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        model = self.dry_run_config("qwen", PARALLEL="2")["models"][0]
+        self.assertEqual(model["kv"], "int8")
+        self.assertEqual(model["parallel"], 2)
+        self.assertIs(type(model["parallel"]), int)
+        self.assertIs(model["slot-full-context"], True)
+
+    def test_invalid_parallel(self):
+        basalt_dir = self.tmp / "basalt-dir"
+        (basalt_dir / "bin").mkdir(parents=True)
+        basalt = basalt_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        basalt.chmod(0o755)
+        self.write_holders()
+        for bad in ("0", "9", "x", "2 "):
+            for dry in ("0", "1"):
+                out = self.run_serve(free_port(), profile="qwen", PARALLEL=bad,
+                                     BASALT_DIR=str(basalt_dir), DRY_RUN=dry)
+                self.assertEqual(out.returncode, 1, f"{bad!r}: {out.stdout}{out.stderr}")
+                self.assertIn("PARALLEL must be a number from 1 to 8", out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
     def pair_configs(self, stdout):
         # qwen-pair under DRY_RUN prints two blocks: command line,
         # "# <config path>", config JSON. raw_decode stops at the end of each

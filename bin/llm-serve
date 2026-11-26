@@ -182,6 +182,7 @@ Environment overrides:
                      deepseek-maya: on / dynamic (default, both mean on) or off. Other profiles ignore it.
   GPUS=LIST          qwen and deepseek: the cards Basalt uses, nvidia-smi numbers, the first is the
                      main card (default: 0 for qwen, 0,1 for deepseek); 0 = one card; auto = every Blackwell card.
+  PARALLEL=N         qwen: batch slots, 1-8 (default 1); above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
                      (default: 16384 for qwen, 2048 for deepseek)
@@ -612,12 +613,21 @@ EOF
       *) GPUS="0" ;;
     esac
   fi
+  # PARALLEL defaults to one batch slot; no arithmetic on it before the check.
+  PARALLEL="${PARALLEL:-1}"
   # Only qwen and deepseek read GPUS; check it here like VISION, before the GPU
   # wait and any start, so a bad value fails fast (also under DRY_RUN). Basalt
   # wants nvidia-smi card numbers, comma-separated (the first is the main card),
   # or auto.
   if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$GPUS" =~ ^(auto|[0-9]+(,[0-9]+)*)$ ]]; then
     echo "llm-serve: GPUS must be auto or card numbers like 0 or 0,1 (got: $GPUS)" >&2
+    return 1
+  fi
+  # Only qwen reads PARALLEL; check it like GPUS above, before the GPU wait and
+  # any start, so a bad value fails fast (also under DRY_RUN). Basalt accepts
+  # 1 to 8 batch slots.
+  if [[ "$PROFILE" == qwen && ! "$PARALLEL" =~ ^[1-8]$ ]]; then
+    echo "llm-serve: PARALLEL must be a number from 1 to 8 (got: $PARALLEL)" >&2
     return 1
   fi
   # Conversation cache defaults are per-profile; an explicitly set value (even
@@ -911,10 +921,14 @@ EOF
         --argjson cc_disk_mib "$CONV_CACHE_DISK_MIB" \
         --argjson cc_slots "$CONV_CACHE_SLOTS" \
         --arg gpus "$GPUS" \
+        --argjson parallel "$PARALLEL" \
         --arg inst "${LLM_SERVE_INSTANCE:-}" \
         --arg cc_dir "$HOME/.cache/basalt/qwen-${LLM_SERVE_INSTANCE:-}/conversations" \
         '{version: 2,
-          models: [{alias: "qwen3.8-flash-next", model: $model, gpu: $gpus, kv: "fp16"}],
+          models: [({alias: "qwen3.8-flash-next", model: $model, gpu: $gpus}
+                    + (if $parallel > 1
+                       then {kv: "int8", parallel: $parallel, "slot-full-context": true}
+                       else {kv: "fp16"} end))],
           engine: ({"max-context": $ctx, "vram-reserve-mib": $rsv,
                     "resident-experts": true, "answer-room": 0,
                     vision: (if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end)}

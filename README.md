@@ -83,6 +83,8 @@ so that checkout must stay),
 `DRY_RUN=1` (print the command — plus the generated config for the engine
 profiles — and exit; no server, no opencode sync, nothing written to `$LOG_DIR`). Extra arguments after the
 profile go to `llama-server` (or to `maya.py` / `basalt serve`).
+`PARALLEL=N` gives the `qwen` profile N Basalt batch slots (1-8, default 1); above 1 the slots share
+int8 K/V (Basalt rates it lossless for this model) and every slot gets the full context.
 `HOST` defaults to `0.0.0.0`, except `qwen`, `deepseek` and `deepseek-maya`
 (the Basalt and Maya profiles),
 which bind to `127.0.0.1` unless `HOST` is set explicitly.
