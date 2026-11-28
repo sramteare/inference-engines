@@ -48,7 +48,7 @@ INITIAL = []                   # the ports given at start: the fallback when llm
 LAST_DISCOVER = None           # monotonic time of the last --ports run (None = run on the first frame)
 PIDS = {}                      # port -> pid last seen on it: another pid on a port = another server
 STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
-              "GPU_FLAGS", "GPU_FLAGS_AT", "TOT_PREV", "TOT")
+              "GPU_FLAGS", "GPU_FLAGS_AT", "TOT")
 
 
 def new_target(port, engine, auto):
@@ -56,8 +56,10 @@ def new_target(port, engine, auto):
     return {"BASE": f"http://{HOST}:{port}", "PORT": port, "ENGINE": engine, "AUTO": auto,
             "LAST_DETECT": 0.0, "PREV": {}, "GPU_CACHE": None, "GPU_CACHE_AT": None,
             "GPU_FLAGS": None, "GPU_FLAGS_AT": None,
-            "TOT_PREV": None, "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
-                                      "t0": None, "seen": set(), "pre_iv": []}}
+            "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
+                    "gen_show": 0.0, "pre_show": 0.0, "t0": None, "done": set(), "base": {},
+                    "gen_iv": [], "pre_iv": [], "gen_s_done": 0.0, "pre_s_done": 0.0,
+                    "prev_cut": None, "prev_wall": None, "prev_row_keys": set()}}
 
 
 def _load(st):
@@ -360,9 +362,14 @@ def bar(frac, width=30):
 
 
 PREV = {}
-TOT_PREV = None            # last total_sample(): (monotonic, wall, per-slot counts, prefill busy, decode busy)
-TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # all-slot tokens and busy seconds this view
-       "t0": None, "seen": set(), "pre_iv": []}   # view start wall time, reads counted, merged read windows
+TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # finished tokens and busy seconds this view
+       "gen_show": 0.0, "pre_show": 0.0,   # displayed tokens: finished plus the running requests' share
+       "t0": None,   # view start wall time
+       "done": set(), "base": {},   # counted request keys, running requests' tokens from before the view
+       "gen_iv": [], "pre_iv": [],   # merged busy windows not yet folded into the seconds below
+       "gen_s_done": 0.0, "pre_s_done": 0.0,   # busy seconds of the windows folded out of those lists
+       "prev_cut": None, "prev_wall": None, "prev_row_keys": set()}   # the previous frame's fold bound,
+       # wall and row keys: no later window starts before them, and a base survives one missing frame
 
 
 def rate(m, tok_key, sec_key):
@@ -604,57 +611,178 @@ def maya_figures(eng, m):
     return (p_last, p_avg, pn, g_last, g_avg, gn, prompt, cached, out)
 
 
-def total_sample(slots):
-    """Basalt's measured all-slot generate rate over the last frame interval: tok/s, None when not measured.
-    Prefill's tokens and time come instead from the finished reads that the decoding slot rows report."""
-    # a read of a request that ends between two frames is never seen: it counts neither tokens nor time
-    global TOT_PREV
-    t, wall = time.monotonic(), time.time()
+def _merge_windows(iv, windows):
+    """iv plus windows as one sorted, non-overlapping list of [start, end] pairs (the inputs are untouched)."""
+    merged = []
+    for a, b in sorted(iv + windows):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def slot_detail(s, indent):
+    """One Basalt slot's per-request detail line, one fixed width on every frame (a 62-column body: 77
+    with the 15-wide "Slot 0 (GPU 0) " prefix, so never past 80 columns and never a shifting column):
+    the cached share of its prompt, time to first token, draft tokens per step (Basalt's draft_len:
+    output tokens per decode window), draft acceptance and acceptance by draft position (its first
+    three positions). Basalt resets prompt_tokens to 0 and reused, ttft_s and draft_len to None when a
+    slot goes idle, while drafts_offered, drafts_accepted, accept_pos and hit keep the LAST finished
+    request's values: an idle row therefore shows dashes for cache, ttft and step and still carries the
+    last request's acc and pos. Any field may be missing or null and renders as a dash in its column."""
+    def cell(text, w):
+        return f"{text:>{w}}" if text is not None else f"{'-':>{w}}"
+    pt, ru = s.get("prompt_tokens"), s.get("reused")
+    p = None
+    if is_num(pt) and pt > 0 and is_num(ru):   # reused can briefly pass prompt_tokens: cap at 100%
+        p = f"{max(0.0, min(100.0, ru / pt * 100)):.1f}%"
+    t = s.get("ttft_s")
+    if is_num(t):   # the tiers keep the value inside its 6-char column for anything is_num() accepts
+        t = max(0.0, t)
+        t = (f"{t:.2f}s" if t < 10 else f"{t:.1f}s" if t < 100
+             else f"{t:.0f}s" if t < 99999.5 else ">1e5s")
+    d = s.get("draft_len")
+    if is_num(d):   # tokens per decode step: capped so the field never passes its 5 characters
+        d = max(0.0, d)
+        d = (f"{d:.2f}" if d < 10 else f"{d:.1f}" if d < 100
+             else "999+" if d >= 999.5 else f"{d:.0f}")
+    off, acc = s.get("drafts_offered"), s.get("drafts_accepted")
+    a = None
+    if is_num(off) and off > 0 and is_num(acc):
+        a = f"{max(0.0, min(100.0, acc / off * 100)):.1f}%"
+    pos = s.get("accept_pos")
+    pos = pos if isinstance(pos, list) else []
+    cells = [f"{max(0, min(100, round(x * 100))):>3}" if is_num(x) else "  -" for x in pos[:3]]
+    pos = " ".join(cells + ["  -"] * (3 - len(cells)))   # an 11-char field: three 3-wide whole percents
+    return (" " * indent + f"cache {cell(p, 6)} ttft {cell(t, 6)} step {cell(d, 5)}"
+            f" acc {cell(a, 6)} pos {pos}")
+
+
+def _fold(iv, done_s, cut):
+    """iv without the windows that end before cut, plus their seconds: no window starting at or after cut
+    can overlap them, so the union length stays the sum of the list and this scalar."""
+    return [w for w in iv if w[1] >= cut], done_s + sum(b - a for a, b in iv if b < cut)
+
+
+def total_sample(slots, records):
+    """Basalt's measured all-slot Prefill/Generate totals, updated every frame. Finished requests come from
+    Basalt's exact records on /metrics (the newest 12 per frame: more finishing between two frames than that
+    are missed in both tokens and time); running requests are provisional until their record arrives, which
+    replaces them exactly. The windows use the server's clock throughout, except a running window's end: the
+    client's time.time(), the same clock on localhost."""
+    wall = time.time()
     rows = ([r for r in slots if isinstance(r, dict) and r.get("is_processing") and "id" in r]
             if isinstance(slots, list) else [])
+    recs = [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
     if TOT["t0"] is None:
         TOT["t0"] = wall   # the first frame: where this view's measurements start
-    for r in rows:   # a row reports its whole read (started, ttft_s, prompt_ms) only once the request decodes
-        if r.get("state") == "decoding" and all(is_num(r.get(k)) for k in
-                                                ("started", "ttft_s", "prompt_ms", "prompt_tokens")):
-            key = (r["id"], r["started"])
-            if key in TOT["seen"]:
-                continue
-            TOT["seen"].add(key)
-            end = r["started"] + r["ttft_s"]
-            if end < TOT["t0"]:   # the read ended before this view began: nothing of it was measured
-                continue
-            TOT["pre_tok"] += max(0, r["prompt_tokens"] - (r["reused"] if is_num(r["reused"]) else 0))
-            start = max(end - r["prompt_ms"] / 1000, TOT["t0"])   # the read's window inside the view
-            merged = []   # keep the read windows sorted and non-overlapping as they pile up
-            for a, b in sorted(TOT["pre_iv"] + [[start, end]]):
-                if merged and a <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], b)
-                else:
-                    merged.append([a, b])
-            TOT["pre_iv"] = merged
-            TOT["pre_s"] = sum(b - a for a, b in TOT["pre_iv"])
-    cur = {r["id"]: (r.get("started"), r.get("state"), r.get("generated")) for r in rows}
-    dec_any = any(v[1] == "decoding" for v in cur.values())
-    gen_now = None
-    if TOT_PREV is not None:
-        pt, pwall, pcur, pdec = TOT_PREV
-        dt = t - pt
-        if 0 < dt <= 10:   # a longer gap = the view was paused: count neither tokens nor time
-            gsum = 0
-            for rid, (started, state, gen) in cur.items():
-                if rid in pcur and pcur[rid][0] == started:   # the same request as the previous frame
-                    pgen = pcur[rid][2]
-                    if is_num(gen) and is_num(pgen):
-                        gsum += max(0, gen - pgen)
-                elif is_num(started) and started >= pwall and is_num(gen):
-                    gsum += gen   # began inside this interval: all of it is new
-            TOT["gen_tok"] += gsum
-            if dec_any or pdec:
-                TOT["gen_s"] += dt
-                gen_now = gsum / dt
-    TOT_PREV = (t, wall, cur, dec_any)
-    return gen_now
+    t0 = TOT["t0"]
+    starts = []   # starts of windows not counted yet: the bound under which windows may be folded
+    rec_keys = set()
+    for r in recs:   # finished requests: the record's exact decode and read windows
+        slot, started = r.get("slot"), r.get("time")
+        if slot is None:   # _slot_of can miss the slot: no row can ever match this key, and the row left
+            slot = "-"     # /slots at the same instant the record appeared, so counting it cannot double up
+        elif isinstance(slot, bool) or not isinstance(slot, int):
+            continue   # an unusable key could poison done: skip the whole record
+        if not is_num(started):
+            continue
+        first, dur = r.get("ttft_s"), r.get("duration_s")
+        if not (is_num(first) and is_num(dur)):
+            continue
+        first = started + first
+        end = max(started + dur, first)   # 0.01/0.1 s rounding can put the end just before the first token
+        ms = r.get("prompt_ms")
+        key = (slot, started)
+        rec_keys.add(key)
+        if key in TOT["done"]:
+            continue
+        TOT["done"].add(key)
+        starts.append(max(first, t0))
+        if is_num(ms):
+            starts.append(max(first - ms / 1000, t0))
+        if end >= t0:   # the decode window clipped to the view, its tokens prorated over the whole window
+            a = max(first, t0)
+            out = r.get("output_tokens")
+            tok = out if is_num(out) else 0
+            TOT["gen_tok"] += tok if end == first else tok * (end - a) / (end - first)
+            TOT["gen_iv"] = _merge_windows(TOT["gen_iv"], [[a, end]])
+        if is_num(ms) and first >= t0:   # the read window [first - ms/1000, first], its fresh tokens too
+            a = max(first - ms / 1000, t0)
+            pt, ru = r.get("prompt_tokens"), r.get("reused")
+            fresh = max(0, (pt if is_num(pt) else 0) - (ru if is_num(ru) else 0))
+            TOT["pre_tok"] += fresh if ms == 0 else fresh * (first - a) / (ms / 1000)
+            TOT["pre_iv"] = _merge_windows(TOT["pre_iv"], [[a, first]])
+    row_keys = set()
+    gen_tmp_iv, pre_tmp_iv = [], []
+    gen_tmp = pre_tmp = 0.0
+    for r in rows:   # running requests: provisional windows and tokens until their record arrives
+        sid, started = r.get("id"), r.get("started")
+        if isinstance(sid, bool) or not isinstance(sid, int) or not is_num(started):
+            continue
+        row_keys.add((sid, started))
+        starts.append(started)   # any state: the safe fold bound for a later window of this row's request
+        key = (sid, started)
+        ttft = r.get("ttft_s")
+        if r.get("state") != "decoding" or not is_num(ttft) or key in TOT["done"]:
+            continue
+        first = started + ttft
+        gen = r.get("generated")
+        gen = gen if is_num(gen) else 0
+        if first < t0 and key not in TOT["base"]:
+            # a request already decoding when the view began: its tokens from before t0 are not ours to
+            # count; what it decoded between t0 and this first sighting is a negligible loss
+            TOT["base"][key] = gen
+        a = max(first, t0)
+        starts.append(a)
+        if a <= wall:
+            gen_tmp_iv.append([a, wall])
+        gen_tmp += gen - TOT["base"].get(key, 0)
+        ms = r.get("prompt_ms")
+        if is_num(ms) and first >= t0:   # its read finished inside the view: provisional until the record
+            ra = max(first - ms / 1000, t0)   # not a fold candidate: this prompt_ms is only an estimate
+            pt, ru = r.get("prompt_tokens"), r.get("reused")
+            fresh = max(0, (pt if is_num(pt) else 0) - (ru if is_num(ru) else 0))
+            pre_tmp += fresh if ms == 0 else fresh * (first - ra) / (ms / 1000)
+            pre_tmp_iv.append([ra, first])
+    # bounded memory: a record that dropped off the newest-12 list never comes back, and a row that is gone
+    # for a second frame has no request left to subtract a baseline for: one missing frame keeps the base
+    if isinstance(records, list):   # a /metrics body with no requests list says nothing about what ended:
+        TOT["done"].intersection_update(rec_keys)   # pruning to empty would recount every record next frame
+    TOT["base"] = {k: v for k, v in TOT["base"].items() if k in row_keys or k in TOT["prev_row_keys"]}
+    # windows ending before the bound can never overlap a later one: a later frame's windows start no
+    # earlier than a start counted this frame, a processing row's started (this frame or last, any state:
+    # a row that finishes between two frames' reads surfaces as a record only on the next one) or the last
+    # frame's wall (a request that started and finished between the reads was in neither list). The bound
+    # is this frame's own minimum, so it cannot drag itself down forever: a window folds once this frame's
+    # bound and the previous frame's bound both lie beyond its end; while no bound exists yet, nothing folds
+    starts.extend(k[1] for k in TOT["prev_row_keys"])
+    if TOT["prev_wall"] is not None:
+        starts.append(TOT["prev_wall"])
+    frame_cut = min(starts) if starts else None
+    if TOT["prev_wall"] is None:
+        cut = -math.inf   # the first frame: no bound has ever existed, nothing may fold
+    elif TOT["prev_cut"] is None or frame_cut < TOT["prev_cut"]:
+        cut = frame_cut   # the second frame folds at its own bound; below it the bound may only fall
+    else:
+        cut = TOT["prev_cut"]
+    TOT["prev_cut"], TOT["prev_wall"], TOT["prev_row_keys"] = frame_cut, wall, row_keys
+    TOT["gen_iv"], TOT["gen_s_done"] = _fold(TOT["gen_iv"], TOT["gen_s_done"], cut)
+    TOT["pre_iv"], TOT["pre_s_done"] = _fold(TOT["pre_iv"], TOT["pre_s_done"], cut)
+    TOT["gen_s"] = TOT["gen_s_done"] + sum(b - a for a, b in _merge_windows(TOT["gen_iv"], gen_tmp_iv))
+    TOT["pre_s"] = TOT["pre_s_done"] + sum(b - a for a, b in _merge_windows(TOT["pre_iv"], pre_tmp_iv))
+    TOT["gen_show"] = TOT["gen_tok"] + gen_tmp
+    TOT["pre_show"] = TOT["pre_tok"] + pre_tmp
+
+
+def reset_totals():
+    """Start this target's measured Prefill/Generate totals over: an engine swap or an unreachable server
+    leaves nothing the running averages could still be about. TOT must change in place: the per-target
+    state swap keeps this very dict object. reset_totals rebuilds TOT from new_target(), so it picks up
+    every Generate key there is."""
+    TOT.clear()
+    TOT.update(new_target(PORT, ENGINE, AUTO)["TOT"])
 
 
 def render():
@@ -668,6 +796,7 @@ def render():
         if detected and detected != ENGINE:
             ENGINE = detected
             PREV.clear()
+            reset_totals()   # an engine swap: the old engine's measured totals mean nothing to the new one
     try:
         m, eng = metrics()
     except Exception as e:
@@ -675,6 +804,7 @@ def render():
         if AUTO:
             ENGINE = None  # server may be restarting or swapped: re-detect next frame
             PREV.clear()
+        reset_totals()   # nothing can be measured while the server is unreachable: the totals start over
         return f"Cannot reach {BASE} ({e}).{hint}"
     model, ctx = server_info()
     try:
@@ -682,7 +812,7 @@ def render():
     except Exception:
         slots = []
     if ENGINE == "basalt":
-        total_sample(slots)   # --once frames sample too: a single one just measures nothing
+        total_sample(slots, (eng or {}).get("requests"))   # --once frames sample too: a single one just measures nothing
     if ctx is None and slots:
         ctx = slots[0].get("n_ctx")
 
@@ -749,10 +879,10 @@ def render():
                                     row.get("max_tokens"))
             ln = live_line(lv.get("phase") if own else None, lv.get("tok_s") if state == "generating" else None,
                            lv.get("elapsed_s") if own else None, prog)
-            if ln:
-                lines.append(ln)
-        else:
-            lines.append("Live       idle")   # static layout: Basalt's Live line never comes and goes
+            lines.append(ln if ln else f"Live       {state}")   # static layout: the Live line never comes and goes
+        else:   # static layout: Basalt's Live line never comes and goes; a state with no progress line gets
+            known = ("idle", "loading", "unloaded", "asleep")   # named when Basalt reports one, else a dash
+            lines.append(f"Live       {state}" if state in known else "Live       -")
     pnow = gnow = None   # live rate overrides (Maya, Basalt): shown instead of "last" while a request runs
     psuf = gsuf = ""     # "in flight" suffixes, only ever set together with their override
     gsuf_k = ""          # Maya: compact generate suffix, used once the exact one would pass 80 columns
@@ -819,8 +949,8 @@ def render():
         if ONCE:   # one frame measures nothing: keep Basalt's own per-request avg, named for what it is
             p_avg, g_avg, a_lab = pa, ga, "avg/req"
         else:
-            p_avg = TOT["pre_tok"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
-            g_avg = TOT["gen_tok"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
+            p_avg = TOT["pre_show"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
+            g_avg = TOT["gen_show"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
             a_lab = "avg"
         lines.append("Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
                      + f"   ({num(m.get('prompt_tokens_total'))} tok, "
@@ -840,6 +970,36 @@ def render():
             lines.append(f"Draft (last req) accepted {acc}/{off}" + (f"  ({acc/off*100:.1f}%)" if off else ""))
         else:
             lines.append("Draft (last req) accepted -/-")   # static layout: never comes and goes
+        et = ((eng or {}).get("engine") or {}).get("expert_total")
+        if is_num(et) or PREV.get("experts"):   # routed experts: where their lookups were served;
+            # static layout: once the line has shown for this target it stays, dashed on the frames
+            # where Basalt clears its engine block while the engine restarts
+            PREV["experts"] = True
+            # a batch window several slots share counts its lookups for each, so only the fractions
+            # are shown, not lookups a second; an idle row keeps the stale split of its last request
+            # (with lookups_s reset to 0), so only the busy rows' hit dicts count here
+            hits = []
+            if is_num(et):   # an engine reporting no expert_total has no routed experts to place
+                for row in slots:
+                    if not (isinstance(row, dict) and row.get("is_processing")):
+                        continue
+                    h = row.get("hit")
+                    if isinstance(h, dict) and all(is_num(h.get(k)) for k in ("vram", "peer", "cpu")):
+                        hits.append(h)
+            def lw(h):   # a row's lookup weight: only a usable positive lookups_s counts
+                ls = h.get("lookups_s")
+                return ls if is_num(ls) and ls > 0 else None
+            wsum = sum(lw(h) for h in hits if lw(h) is not None)
+            if wsum > 0:   # a row without a usable lookups_s weighs nothing against the ones that have
+                fr = [sum(h.get(k) * (lw(h) or 0) for h in hits) / wsum for k in ("vram", "peer", "cpu")]
+            elif hits:   # no row has a usable lookups_s: every row weighs the same 1
+                fr = [sum(h.get(k) for h in hits) / len(hits) for k in ("vram", "peer", "cpu")]
+            else:
+                fr = [None, None, None]
+
+            def exp(v):   # one Experts fraction, or a dash in the very same 6-char width
+                return f"{v * 100:5.1f}%" if v is not None else f"{'-':>6}"
+            lines.append("Experts    " + f"VRAM {exp(fr[0])}  peer card {exp(fr[1])}  CPU/RAM {exp(fr[2])}")
     else:
         d = m.get("spec_decode_num_draft_tokens_total")
         if d is not None:
@@ -897,6 +1057,8 @@ def render():
         g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
         prefix = f"Slot {sid} (GPU {g}) " if gpu_label else f"Slot {sid}     "
         lines.append(f"{prefix}{state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
+        if ENGINE == "basalt":   # every Basalt slot gets its detail line, busy or idle: static layout
+            lines.append(slot_detail(s, len(prefix)))
 
     lines.extend(gpu(gpu_indices()).splitlines())
     lines.append("-" * 72)

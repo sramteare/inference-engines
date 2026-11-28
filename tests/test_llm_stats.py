@@ -1090,7 +1090,7 @@ class LlmStatsHeaderTest(unittest.TestCase):
 
     def test_basalt_header_unchanged(self):
         out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
-        self.assertIn("Live       idle", out.stdout)   # static layout: the Live line stays, idle here
+        self.assertIn("Live       -", out.stdout)   # static layout: the Live line stays, this stub reports no state
 
     def test_llamacpp_header_unchanged(self):
         out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
@@ -1226,6 +1226,16 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertEqual(live_line(out), "Live       idle")   # static layout: the line never comes and goes
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "))
 
+    def test_other_static_states_are_named_or_dashed(self):
+        for state in ("loading", "unloaded", "asleep"):   # states with nothing live to show get their name
+            self.assertEqual(live_line(self.run_live({"state": state})), f"Live       {state}")
+        for live in ({}, {"state": ""}, {"state": "thinking"}, "broken", []):   # unknown or missing: a dash
+            self.assertEqual(live_line(self.run_live(live)), "Live       -")
+
+    def test_reading_without_any_progress_still_shows_the_state(self):
+        out = self.run_live({"state": "reading"}, [{**self.READ_ROW, "prefill_done": None}])
+        self.assertEqual(live_line(out), "Live       reading")   # no phase, elapsed or progress: state only
+
 
 def slot_line(stdout):
     return next((l for l in stdout.splitlines() if l.startswith("Slot 0")), "")
@@ -1312,24 +1322,36 @@ cat "__SS__"
 class TotalBasaltServer(HTTPServer):
     slots = []           # the /slots list the test mutates between frames
     live = {}            # the /metrics live block the test mutates between frames
+    requests = []        # the /metrics finished-request records the test mutates between frames
 
 
 class TotalBasaltHandler(StubHandler):
-    # a Basalt stub whose /slots list and /metrics live block the test controls between frames
+    # a Basalt stub whose /slots rows, /metrics live block and finished-request records the test controls
     def do_GET(self):
         self.respond({
             "/health": {"service": "basalt", "status": "ok"},
             "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 524288}}]},
             "/metrics": {"engine": BASALT_ENGINE, "live": self.server.live,
+                         "requests": self.server.requests,
                          "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
                                     "prompt_ms": 0.0, "decode_ms": 0.0}},
             "/slots": self.server.slots,
         })
 
 
+class FlipBasaltHandler(TotalBasaltHandler):
+    # the same stub after its server was swapped for llama.cpp: /health no longer names the service and
+    # /metrics answers Prometheus text like llama-server's
+    def do_GET(self):
+        if self.server.llama:
+            self.respond({"/health": {"status": "ok"}, "/metrics": PROMETHEUS})
+            return
+        super().do_GET()
+
+
 class TotalClock:
     """A fake time module for the dashboard: the test advances t and wall itself, so frame intervals are exact."""
-    def __init__(self, t=1000.0, wall=1700000000.0):
+    def __init__(self, t=1000.0, wall=1000.0):
         self.t, self.wall = t, wall
 
     def monotonic(self):
@@ -1340,8 +1362,8 @@ class TotalClock:
 
 
 class LlmStatsBasaltTotalTest(unittest.TestCase):
-    """Basalt's all-slot Prefill/Generate totals the dashboard measures itself: a live view against a stub
-    whose /slots rows the test mutates between frames, on a hand-driven clock so every interval is exact."""
+    """Basalt's all-slot Prefill/Generate totals: finished requests are measured from the exact windows Basalt
+    lists on /metrics, and running rows only supply the provisional share until that record arrives."""
     GEN = {"state": "generating", "slots": {"active": 2}, "queued": 0}
     LIVE_FOOTER = "now, avg = all slots; avg = while this view runs. Ctrl+C to exit."
     ONCE_FOOTER = "last = most recent request, avg/req = per request since start. Ctrl+C to exit."
@@ -1353,8 +1375,9 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def load(self):
-        """The module in-process against the stub, --engine basalt, live view, on the test's own clock."""
+    def load(self, args=None):
+        """The module in-process against the stub, --engine basalt (or the test's args, with "{port}" for the
+        stub's port), live view, on the test's own clock."""
         import importlib.util
         from importlib.machinery import SourceFileLoader
         self.server = self.serve()
@@ -1362,17 +1385,19 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(
             importlib.util.spec_from_loader("llm_stats_basalt_total", loader))
         loader.exec_module(mod)
-        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
-                                        "--port", str(self.server.server_address[1])]))
+        mod.configure(mod.p.parse_args([a.replace("{port}", str(self.server.server_address[1])) for a in
+                                        (args or ["--engine", "basalt", "--host", "127.0.0.1", "--port", "{port}"])]))
         mod.ONCE = False
         self.clock = TotalClock()
         mod.time = self.clock   # render()'s and total_sample()'s clock: the test says when a frame happens
         return mod
 
-    def frame(self, mod, slots, live, advance=1.0):
-        """One frame: the test mutates the stub, moves the clock on by advance seconds, and renders."""
+    def frame(self, mod, slots, live, records=None, advance=1.0):
+        """One frame: the test mutates the stub's rows, live block and finished records, moves the clock on by
+        advance seconds, and renders."""
         self.server.slots = slots
         self.server.live = live
+        self.server.requests = records if records is not None else []
         self.clock.t += advance
         self.clock.wall += advance
         return mod.render()
@@ -1382,77 +1407,254 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "decoding",
                 "started": started, "generated": generated}
 
+    def dcf(self, sid, started, generated, ttft):
+        # a decoding row that knows its first token: its Generate window opens at started + ttft
+        return {**self.dec(sid, started, generated), "ttft_s": ttft}
+
     @staticmethod
     def pre(sid, started, done, reused=None):
         return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "prefill",
                 "started": started, "prefill_done": done, "reused": reused, "generated": 0}
 
-    def test_two_decoding_slots_measured_avg_matches_live_total(self):
-        mod = self.load()
-        w = self.clock.wall
-        out = self.frame(mod, [self.dec(0, w, 100), self.dec(1, w, 50)], {**self.GEN, "tok_s": 350.0})
-        self.assertIn("avg        - tok/s", rate_line(out, "Generate"))   # the first frame measures nothing
-        self.frame(mod, [self.dec(0, w, 300), self.dec(1, w, 200)], {**self.GEN, "tok_s": 350.0})
-        out = self.frame(mod, [self.dec(0, w, 500), self.dec(1, w, 350)], {**self.GEN, "tok_s": 350.0})
-        # 700 tokens over the 2 measured seconds = 350.0: Basalt's live tok_s is the same all-slot total
-        self.assertTrue(rate_line(out, "Generate").startswith(
-            "Generate   now     350.0 tok/s   avg    350.0 tok/s"), rate_line(out, "Generate"))
+    @staticmethod
+    def rec(slot, time, ttft, duration, output, ms=None, prompt=0, reused=0):
+        """A Basalt /metrics finished-request record: decode [time + ttft, time + duration], and its read
+        window only when prompt_ms is numeric."""
+        r = {"slot": slot, "time": time, "ttft_s": ttft, "duration_s": duration,
+             "output_tokens": output}
+        if ms is not None:
+            r["prompt_ms"] = ms
+            r["prompt_tokens"] = prompt
+            r["reused"] = reused
+        return r
 
-    def test_gap_over_ten_seconds_counts_neither_tokens_nor_time(self):
+    def test_a_finished_record_counts_only_its_view_window(self):
         mod = self.load()
-        w = self.clock.wall
-        self.frame(mod, [self.dec(0, w, 100)], self.GEN)
-        self.frame(mod, [self.dec(0, w, 300)], self.GEN)   # +1 s: 200 tok / 1 s
-        out = self.frame(mod, [self.dec(0, w, 900)], self.GEN, advance=11.0)   # the view was paused
-        self.assertEqual((mod.TOT["gen_tok"], mod.TOT["gen_s"]), (200, 1.0))
-        self.assertIn("avg    200.0 tok/s", rate_line(out, "Generate"))   # the avg is exactly where it was
-
-    def test_new_request_adds_all_generated_old_started_adds_nothing(self):
-        mod = self.load()
-        w = self.clock.wall
-        self.frame(mod, [self.dec(0, w, 40)], self.GEN)   # request A started at this frame's wall time
-        self.frame(mod, [self.dec(0, self.clock.wall, 120)], self.GEN)   # B began inside the last interval
-        self.assertEqual(mod.TOT["gen_tok"], 120)   # B is new: its whole count, not a difference
-        out = self.frame(mod, [self.dec(0, w, 500)], self.GEN)   # a started older than the previous frame
-        self.assertEqual(mod.TOT["gen_tok"], 120)   # it began before the view: nothing of it is counted
-        self.assertIn("avg     60.0 tok/s", rate_line(out, "Generate"))   # 120 tok over 2 busy seconds
-
-    def rd(self, sid, started, ttft, ms, prompt, reused=None):
-        # a decoding row reports its finished read: window [started + ttft - ms, started + ttft]
-        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "decoding",
-                "started": started, "generated": 0, "ttft_s": ttft, "prompt_ms": ms,
-                "prompt_tokens": prompt, "reused": reused}
-
-    def test_two_overlapping_reads_avg_the_union_window(self):
-        mod = self.load()
-        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
         t0 = self.clock.wall
-        a = self.rd(0, t0, 2.0, 2000.0, 10000)   # read [t0, t0+2], nothing cached
-        b = self.rd(1, t0 + 1.5, 1.5, 1500.0, 8000, 4000)   # read [t0+1.5, t0+3], half cached
-        self.frame(mod, [a, b], self.GEN)
-        out = self.frame(mod, [a, b], self.GEN)   # seen once: the second frame counts nothing again
+        out = self.frame(mod, [], {**self.GEN, "tok_s": 250.0}, advance=1.8,
+                         records=[self.rec(0, t0, 0.0, 1.8, 450)])
+        self.assertEqual(mod.TOT["gen_tok"], 450)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.8, delta=1e-6)
+        self.assertEqual(mod.TOT["gen_show"], 450)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+    def test_b_running_request_is_provisional_then_the_record_replaces_it(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        row = self.dcf(0, t0, 250, 0.0)
+        out = self.frame(mod, [row], {**self.GEN, "tok_s": 250.0})
+        self.assertEqual(mod.TOT["gen_tok"], 0)   # still provisional: no finished record has arrived
+        self.assertEqual(mod.TOT["gen_show"], 250)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+        out = self.frame(mod, [], {**self.GEN, "tok_s": 250.0}, advance=0.8,
+                         records=[self.rec(0, t0, 0.0, 1.8, 450)])
+        self.assertEqual(mod.TOT["gen_tok"], 450)   # the record replaces the provisional row exactly
+        self.assertEqual(mod.TOT["gen_show"], 450)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.8, delta=1e-6)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+    def test_c_request_decoding_before_the_view_counts_only_its_after_view_tokens(self):
+        mod = self.load()
+        self.frame(mod, [self.dcf(0, self.clock.wall - 1.0, 100, 1.0)], self.GEN)   # t0, plus a base of 100
+        t0 = self.clock.wall
+        out = self.frame(mod, [], self.GEN, advance=5.0,
+                         records=[self.rec(0, t0 - 2.0, 1.0, 7.0, 600)])
+        self.assertAlmostEqual(mod.TOT["gen_tok"], 500.0)   # 600 output, 100 decoded before t0
+        self.assertAlmostEqual(mod.TOT["gen_s"], 5.0, delta=1e-9)
+        self.assertAlmostEqual(mod.TOT["gen_show"], 500.0)
+        self.assertIn("avg    100.0 tok/s", rate_line(out, "Generate"))
+
+    def test_d_two_overlapping_decode_windows_are_measured_as_one_union(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(1, t0 + 1.0, 0.0, 2.0, 600), self.rec(0, t0, 0.0, 2.0, 400)]
+        out = self.frame(mod, [], self.GEN, advance=3.0, records=recs)
+        self.assertEqual(mod.TOT["gen_tok"], 1000)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 3.0, delta=1e-9)   # [t0, t0+2] union [t0+1, t0+3]
+        self.assertIn("avg    333.3 tok/s", rate_line(out, "Generate"))
+
+    def test_e_two_overlapping_read_windows_are_measured_as_one_union(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(1, t0, 3.0, 3.0, 0, ms=1500.0, prompt=8000, reused=4000),
+                self.rec(0, t0, 2.0, 2.0, 0, ms=2000.0, prompt=10000, reused=0)]
+        out = self.frame(mod, [], self.GEN, advance=3.0, records=recs)
         self.assertEqual(mod.TOT["pre_tok"], 14000)   # 10000 + (8000 - 4000): the cache is never "read"
-        self.assertAlmostEqual(mod.TOT["pre_s"], 3.0)   # the union [t0, t0+3] of the two overlapping windows
-        self.assertIn("avg   4666.7 tok/s", rate_line(out, "Prefill"))   # 14000 tok over 3.0 s
+        self.assertAlmostEqual(mod.TOT["pre_s"], 3.0, delta=1e-9)   # [t0, t0+2] union [t0+1.5, t0+3]
+        self.assertIn("avg   4666.7 tok/s", rate_line(out, "Prefill"))
 
-    def test_one_read_seen_in_three_frames_counted_once(self):
+    def test_f_read_window_straddling_the_view_prorates_its_tokens(self):
         mod = self.load()
-        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
         t0 = self.clock.wall
-        row = self.rd(0, t0, 1.0, 1000.0, 3000, 500)   # read [t0, t0+1], 500 cached
-        self.frame(mod, [row], self.GEN)
-        self.frame(mod, [row], self.GEN)
-        out = self.frame(mod, [row], self.GEN)
-        self.assertEqual((mod.TOT["pre_tok"], mod.TOT["pre_s"]), (2500, 1.0))   # counted at the first sighting
-        self.assertIn("avg   2500.0 tok/s", rate_line(out, "Prefill"))   # 2500 fresh tok over the 1.0 s read
+        out = self.frame(mod, [], self.GEN,
+                         records=[self.rec(0, t0 - 9.9, 10.0, 10.0, 0,
+                                           ms=10000.0, prompt=100000, reused=0)])
+        self.assertAlmostEqual(mod.TOT["pre_tok"], 1000.0, delta=1e-3)   # the visible 0.1 s of a 10 s read
+        self.assertAlmostEqual(mod.TOT["pre_s"], 0.1, delta=1e-3)
+        self.assertAlmostEqual(mod.TOT["pre_show"], 1000.0, delta=1e-3)
+        self.assertIn("avg  10000.0 tok/s", rate_line(out, "Prefill"))
 
-    def test_read_ended_before_the_first_frame_counts_nothing(self):
+    def test_g_finished_requests_are_counted_once_and_old_records_ignored(self):
         mod = self.load()
-        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
         t0 = self.clock.wall
-        out = self.frame(mod, [self.rd(0, t0 - 2.0, 0.5, 500.0, 5000)], self.GEN)   # read ended at t0 - 1.5
-        self.assertEqual((mod.TOT["pre_tok"], mod.TOT["pre_s"], mod.TOT["pre_iv"]), (0, 0.0, []))
-        self.assertIn("avg        - tok/s", rate_line(out, "Prefill"))   # nothing measured yet
+        recs = [self.rec(0, t0, 0.0, 1.0, 100), self.rec(1, t0 - 2.0, 0.0, 0.5, 999)]
+        self.frame(mod, [], self.GEN, advance=2.0, records=recs)
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # the old record ended before t0: ignored
+        self.frame(mod, [], self.GEN, records=recs)   # the same list again: counted at most once
+        self.assertEqual(mod.TOT["gen_tok"], 100)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+
+    def test_h_repeated_finished_records_keep_the_state_bounded(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        for _ in range(200):
+            rec = self.rec(0, self.clock.wall, 0.0, 1.0, 250)
+            self.frame(mod, [], self.GEN, records=[rec])
+        self.assertLessEqual(len(mod.TOT["done"]), 12)   # only the current request list can be remembered
+        self.assertEqual(mod.TOT["base"], {})   # no running rows: no baselines survive
+        self.assertLessEqual(len(mod.TOT["gen_iv"]), 3)   # windows are merged or folded, never kept per frame
+
+    def test_i_invalid_records_and_rows_are_skipped(self):
+        mod = self.load()
+        bad_row = self.dcf(0, self.clock.wall, 50, 1.0)
+        bad_row["id"] = [0]   # a row whose slot id is not an integer cannot have a request key
+        bad_rec = self.rec("0", self.clock.wall, 0.0, 1.0, 100)   # a record whose slot is not an int
+        self.frame(mod, [bad_row], self.GEN, records=[bad_rec])
+        self.assertEqual(mod.TOT["gen_tok"], 0)
+        self.assertEqual(mod.TOT["gen_show"], 0)
+        self.assertEqual(mod.TOT["done"], set())
+        self.assertEqual(mod.TOT["base"], {})
+
+    def test_unreachable_server_resets_the_measured_totals(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, advance=2.0, records=[self.rec(0, t0, 0.0, 1.0, 300)])
+        self.assertEqual(mod.TOT["gen_tok"], 300)
+        self.server.shutdown()
+        self.server.server_close()   # even with an explicit --engine/--port, an unreachable server resets
+        out = mod.render()
+        self.assertIn("Cannot reach", out)
+        self.assertEqual(mod.TOT["gen_tok"], 0)
+        self.assertIsNone(mod.TOT["t0"])
+
+    def test_engine_change_resets_the_measured_totals(self):
+        # --engine auto: the 5 s re-detect notices the swapped server, and the old engine's totals start over
+        mod = self.load(["--engine", "auto", "--host", "127.0.0.1", "--port", "{port}"])
+        self.server.RequestHandlerClass = FlipBasaltHandler
+        self.server.llama = False
+        self.frame(mod, [], self.GEN)   # the first frame: detect() finds basalt, the 5 s re-detect starts
+        w = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(0, w, 0.0, 1.0, 100)])
+        self.frame(mod, [], self.GEN, records=[self.rec(0, w + 1.0, 0.0, 1.0, 200)])
+        self.assertEqual(mod.TOT["gen_tok"], 300)
+        self.server.llama = True   # the server is swapped for a llama.cpp one
+        self.frame(mod, [], self.GEN, advance=5.0)   # the re-detect notices it
+        self.assertEqual(mod.ENGINE, "llamacpp")
+        self.assertEqual(mod.TOT["gen_tok"], 0)   # the new engine's totals start over
+        self.assertIsNone(mod.TOT["t0"])
+
+    def test_fold_bound_survives_the_frame_a_row_vanishes_in(self):
+        # R2's record is listed while R1 still decodes; R1 finishes between one frame's /metrics and /slots
+        # reads (so it is in neither list for that frame) and its record only arrives on the next frame
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        r2 = self.rec(1, t0 + 1.0, 0.0, 3.0, 600)   # decode [1002, 1005], counted while R1 is running
+        self.frame(mod, [self.dcf(0, t0, 100, 0.0)], self.GEN, records=[r2])   # R1 decoding since t0
+        self.frame(mod, [], self.GEN, records=[r2])   # R1 missing: it finished between the two reads
+        self.frame(mod, [], self.GEN, records=[r2, self.rec(0, t0, 0.0, 8.9, 890)])   # its record lands
+        self.assertAlmostEqual(mod.TOT["gen_s"], 8.9, delta=1e-6)   # [1001, 1009.9] union [1002, 1005]
+
+    def test_read_fold_bound_uses_the_rows_started_not_its_estimate(self):
+        # A's counted read [1000, 1002] must not fold away because B's row estimates its read start with
+        # its estimated prompt_ms; B finishes between two frames' reads, and its record's exact read is
+        # [1001.5, 1005]: the union stays [1000, 1005] = 5.0 s
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = the clock's start
+        t0 = self.clock.wall
+        a = self.rec(0, t0, 2.0, 3.0, 300, ms=2000.0, prompt=2000)   # counted read [1000, 1002]
+        self.frame(mod, [], self.GEN, records=[a])
+        b = {**self.dcf(1, t0 + 1.0, 100, 4.0), "prompt_ms": 1000.0, "prompt_tokens": 1000, "reused": 0}
+        self.frame(mod, [b], self.GEN, advance=4.0, records=[a])   # its estimated read would start at 1004
+        self.frame(mod, [], self.GEN, records=[a])   # B missing: it finished between the two reads
+        self.frame(mod, [], self.GEN, records=[a, self.rec(1, t0 + 1.0, 4.0, 5.0, 500, ms=3500.0,
+                                                           prompt=1000)])   # exact read [1001.5, 1005]
+        self.assertAlmostEqual(mod.TOT["pre_s"], 5.0, delta=1e-9)   # [1000, 1002] union [1001.5, 1005]
+
+    def test_decode_end_clamps_to_the_first_token(self):
+        # rounding (ttft to 0.01, duration to 0.1) can put a record's end before its first token: the
+        # decode window clamps to zero length, so gen_s never dips below the seconds counted so far
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(0, t0, 1.24, 1.2, 100)])
+        self.assertEqual(mod.TOT["gen_s"], 0.0)
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # end == first: the full output is prorated to itself
+        self.assertEqual(mod.TOT["gen_show"], 100)
+
+    def test_baseline_survives_one_frame_without_the_row(self):
+        # a pre-t0 request's baseline keys on its (id, started): a row missing for a single frame must not
+        # drop it, or the request's whole generated count is re-baselined and gen_show falls to 0 on return
+        mod = self.load()
+        started = self.clock.wall - 2.0   # its first token two seconds later lands before t0: baseline mode
+        self.frame(mod, [self.dcf(0, started, 100, 1.0)], self.GEN)   # t0, plus a baseline of 100
+        self.frame(mod, [], self.GEN)   # the row is missing for one frame
+        self.frame(mod, [self.dcf(0, started, 300, 1.0)], self.GEN)   # back, 200 tokens later
+        self.assertAlmostEqual(mod.TOT["gen_show"], 200.0)   # 300 - 100: the baseline survived the gap
+
+    def test_a_frame_without_a_requests_list_keeps_done(self):
+        # a /metrics body whose requests is null: the records step is skipped and done must survive it, or
+        # the next frame's newest-12 list recounts every record it still holds
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(0, t0, 0.0, 1.0, 100)]
+        self.frame(mod, [], self.GEN, records=recs)   # counted once
+        self.server.slots, self.server.live, self.server.requests = [], self.GEN, None
+        self.clock.t += 1.0
+        self.clock.wall += 1.0
+        mod.render()   # a frame with no requests list at all
+        self.frame(mod, [], self.GEN, records=recs)   # the same record listed again
+        self.assertEqual(mod.TOT["done"], {(0, t0)})
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # still counted exactly once
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+
+    def test_a_record_without_a_slot_is_still_counted(self):
+        # _slot_of can return None: the record keys on ("-", time), which no row can match, and its row
+        # left /slots at the same instant the record appeared, so there is no double count either way
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(None, t0, 0.0, 2.0, 200)])
+        self.assertEqual(mod.TOT["done"], {("-", t0)})
+        self.assertEqual(mod.TOT["gen_tok"], 200)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 2.0, delta=1e-6)
+        # a bool slot is not a slot: such a record is still skipped whole
+        self.frame(mod, [], self.GEN, records=[self.rec(True, t0 + 1.0, 0.0, 1.0, 500)])
+        self.assertEqual(mod.TOT["gen_tok"], 200)
+
+    def test_windows_fold_every_frame_so_the_lists_stay_bounded(self):
+        # the fold bound is this frame's own minimum: folding the previous frame's bound into it could only
+        # ever pull it down until nothing folded again. A 0.5 s request finishes every 3 s for 300 s, the
+        # windows never merge, and a bound that stops moving would leave gen_iv holding all 100 of them
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        for f in range(1, 301):
+            recs = [self.rec(0, t0 + f - 0.5, 0.0, 0.5, 10)] if f % 3 == 0 else None
+            self.frame(mod, [], self.GEN, records=recs)
+        self.assertLessEqual(len(mod.TOT["gen_iv"]), 3)
+        self.assertEqual(mod.TOT["gen_tok"], 1000)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 50.0, delta=0.01)   # 100 disjoint windows of 0.5 s
 
     def test_first_frame_dashes_both_avgs_and_shows_the_live_footer(self):
         mod = self.load()
@@ -1477,7 +1679,7 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": False}]
         idle = run_stats(port)   # --once: no live view, but the static Live and Draft lines stay
         self.assertEqual(idle.returncode, 0, idle.stderr)
-        self.assertIn("Live       idle", idle.stdout)
+        self.assertIn("Live       -", idle.stdout)   # no live block state on this stub: the dash
         self.assertIn("Draft (last req) accepted -/-", idle.stdout)
         server.live = {"state": "generating", "phase": "writing", "tok_s": 40.0,
                        "elapsed_s": 1.0, "generated": 40, "max_tokens": 512}
@@ -1500,6 +1702,169 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         self.assertNotIn("avg/req", out.stdout)
         self.assertEqual(out.stdout.splitlines()[-1],
                          "last = most recent request, avg = since server start. Ctrl+C to exit.")
+
+
+class DetailBasaltServer(HTTPServer):
+    engine = {}          # the /metrics "engine" block the test sets
+    slots = []           # the /slots list the test sets
+
+
+class DetailBasaltHandler(StubHandler):
+    # a Basalt stub whose /metrics engine block and /slots list are set per test
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": self.server.engine, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
+    """The detail line under every Basalt slot line (cache share, ttft, draft tokens per step and
+    acceptance, acceptance by position) and the Experts line of a routed-experts model. Static layout:
+    both are always there for Basalt and never for Maya or llama.cpp."""
+    QWEN = {"id": 0, "is_processing": True, "state": "decoding", "prompt_tokens": 70273, "reused": 70189,
+            "ttft_s": 0.51, "draft_len": 2.38, "drafts_offered": 3613, "drafts_accepted": 2593,
+            "accept_pos": [0.722, 0.712, 0.717, 0.714, 1.0, 1.0], "hit": None, "card": 0}
+    QWEN_DETAIL = "           cache  99.9% ttft  0.51s step  2.38 acc  71.8% pos  72  71  72"
+    DASH_DETAIL = "           cache      - ttft      - step     - acc      - pos   -   -   -"
+    IDLE = {"id": 0, "is_processing": False, "prompt_tokens": 0, "reused": None, "ttft_s": None,
+            "draft_len": None, "drafts_offered": 900, "drafts_accepted": 646, "accept_pos": [0.72, 0.5]}
+    IDLE_DETAIL = "           cache      - ttft      - step     - acc  71.8% pos  72  50   -"
+    EXPERTS = "Experts    VRAM  90.0%  peer card  10.0%  CPU/RAM   0.0%"
+    EXPERTS_DASH = "Experts    VRAM      -  peer card      -  CPU/RAM      -"
+
+    def run_dash(self, engine, slots):
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = engine
+        server.slots = slots
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    @staticmethod
+    def detail_after(stdout, sid):
+        """The line right after the slot's own line."""
+        lines = stdout.splitlines()
+        i = next(i for i, ln in enumerate(lines) if ln.startswith(f"Slot {sid} "))
+        return lines[i + 1]
+
+    @staticmethod
+    def experts_lines(stdout):
+        return [ln for ln in stdout.splitlines() if ln.startswith("Experts")]
+
+    def test_detail_line_under_a_busy_pool_row(self):
+        out = self.run_dash({}, [self.QWEN])
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_DETAIL)
+
+    def test_detail_line_of_a_bare_row_is_all_dashes(self):
+        out = self.run_dash({}, [{"id": 0}])
+        d = self.detail_after(out, 0)
+        self.assertEqual(d, self.DASH_DETAIL)   # every field missing: a dash in each column
+        q = self.QWEN_DETAIL   # every column is fixed now: the pos labels sit at the same index
+        self.assertEqual(d.rindex("pos "), q.rindex("pos "))
+
+    def test_detail_indents_follow_the_labelled_prefix(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0, "card": c}
+                for i, c in enumerate([0, 0, 1, 1])]
+        out = self.run_dash({}, rows)
+        for sid in range(4):
+            d = self.detail_after(out, sid)
+            self.assertEqual(len(d) - len(d.lstrip(" ")), 15)   # "Slot 0 (GPU 0) " is 15 wide
+            self.assertTrue(d.startswith(" " * 15 + "cache "), d)
+
+    def test_experts_line_weights_lookups(self):
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 0.6, "peer": 0.4, "cpu": 0, "lookups_s": 1000}},
+                {"id": 1, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 3000}}]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS])   # (0.6x1000 + 1.0x3000) / 4000 = 90%
+
+    def test_experts_line_dashes_without_hit_dicts(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": True, "ctx_used": 0, "hit": None}
+                for i in range(2)]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS_DASH])
+        self.assertEqual(len(self.EXPERTS_DASH), len(self.EXPERTS))   # the dash columns line up
+
+    def test_no_experts_line_without_expert_total(self):
+        out = self.run_dash(BASALT_ENGINE, [self.QWEN])   # this model has no routed experts
+        self.assertEqual(self.experts_lines(out), [])
+
+    def load_mod(self, name):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        return mod
+
+    def test_detail_line_is_fixed_width_within_80_columns(self):
+        mod = self.load_mod("llm_stats_detail_width")
+        widest = {"prompt_tokens": 1000, "reused": 1000, "ttft_s": 99999, "draft_len": 5000,
+                  "drafts_offered": 100, "drafts_accepted": 100, "accept_pos": [1.0, 1.0, 1.0]}
+        for row in (widest, {}, self.QWEN, self.IDLE):   # widest, bare, busy and idle: one length
+            line = mod.slot_detail(row, 15)   # "Slot 0 (GPU 0) " is the widest prefix
+            self.assertLessEqual(len(line), 80, line)
+            self.assertEqual(len(line), len(mod.slot_detail(widest, 15)), f"{row}:\n{line}")
+
+    def test_idle_row_dashes_the_reset_fields_and_keeps_the_last_requests_acc_and_pos(self):
+        out = self.run_dash({}, [self.IDLE])   # shaped the way Basalt's reset idle row is
+        self.assertEqual(self.detail_after(out, 0), self.IDLE_DETAIL)
+
+    def test_busy_and_idle_detail_lines_of_a_slot_have_the_same_length(self):
+        busy = self.detail_after(self.run_dash({}, [self.QWEN]), 0)
+        idle = self.detail_after(self.run_dash({}, [self.IDLE]), 0)
+        self.assertEqual(len(busy), len(idle), f"{busy!r}\n{idle!r}")
+        self.assertEqual(busy.rindex("pos "), idle.rindex("pos "))
+
+    def test_experts_line_ignores_the_stale_hits_of_idle_rows(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 0}} for i in range(2)]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS_DASH])
+
+    def test_experts_line_of_a_busy_row_without_lookups_s_is_its_own_split(self):
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 0.25, "peer": 0.75, "cpu": 0, "lookups_s": None}},
+                {"id": 1, "n_ctx": 131072, "is_processing": False, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 5000}}]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out),   # one usable busy row: no weighting, its own split
+                         ["Experts    VRAM  25.0%  peer card  75.0%  CPU/RAM   0.0%"])
+
+    def test_experts_line_stays_dashed_after_the_engine_block_clears(self):
+        # in-process frames on one target: Basalt clears its engine block while the engine restarts
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = {"expert_total": 256}
+        server.slots = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                         "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 100}}]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_experts_frames")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(server.server_address[1])]))
+        self.assertEqual(self.experts_lines(mod.render()),
+                         ["Experts    VRAM 100.0%  peer card   0.0%  CPU/RAM   0.0%"])
+        server.engine = {}   # the restart: expert_total is gone, but the line stays (dashed)
+        self.assertEqual(self.experts_lines(mod.render()), [self.EXPERTS_DASH])
+
+    def test_llamacpp_gets_neither_detail_nor_experts_lines(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("cache ", out.stdout)
+        self.assertNotIn("Experts", out.stdout)
 
 
 class LlmStatsGpuTest(unittest.TestCase):
