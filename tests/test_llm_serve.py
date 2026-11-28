@@ -1674,6 +1674,60 @@ class LlmServeStatsTest(unittest.TestCase):
     def test_ports_prints_nothing_and_exits_0_when_no_server_runs(self):
         self.assertEqual(self.run_ports(), [])
 
+    def stub_ss(self, *specs):
+        # Rewrite the stub `ss` so it reports these (port, pid) pairs, in the
+        # line format of `ss -ltnpH`.
+        script = ["#!/bin/sh"]
+        for port, pid in specs:
+            line = (f'LISTEN 0 256 127.0.0.1:{port} 0.0.0.0:* '
+                    f'users:(("python",pid={pid},fd=3))')
+            script.append(f"printf '%s\\n' '{line}'")
+        (self.stub_bin / "ss").write_text("\n".join(script) + "\n")
+
+    def fake_listener(self, port, argv0, *args):
+        # A process running with argv[0] replaced by argv0 and args following it,
+        # like a real server started under its own name; the stub `ss` claims the
+        # pid listens on port (find_servers only reads its argv, never the socket).
+        sleep = "import time; time.sleep(600)"
+        p = subprocess.Popen(
+            ["bash", "-c", 'exec -a "$0" "$@"', argv0, sys.executable, "-c", sleep, *args]
+        )
+        self.procs.append(p)
+        cmdline = Path(f"/proc/{p.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                argv = []
+            if argv and argv[0] == argv0.encode():
+                break  # exec -a has happened: the argv is final
+            if time.monotonic() > deadline:
+                self.fail(f"fake listener on port {port} never renamed itself")
+            time.sleep(0.05)
+        self.stub_ss((port, p.pid))
+        return p.pid
+
+    def test_ports_ignores_a_pytest_run_under_a_basalt_path(self):
+        # The old substring match took the "basalt" of the venv path of a pytest
+        # run in the Basalt tree for a server on a random port.
+        self.fake_listener(9311, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "pytest", "serve/tests", "-q")
+        self.assertEqual(self.run_ports(), [])
+
+    def test_ports_prints_the_basalt_python_server(self):
+        pid = self.fake_listener(9312, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                                 "-m", "serve.server", "--engine-bin", "/x/bin/basalt")
+        self.assertEqual(self.run_ports(), [f"9312 {pid}"])
+
+    def test_ports_prints_llama_server_named_by_argv0(self):
+        pid = self.fake_listener(9313, "llama-server")
+        self.assertEqual(self.run_ports(), [f"9313 {pid}"])
+
+    def test_ports_ignores_a_helper_named_after_basalt(self):
+        self.fake_listener(9314, "/x/bin/basalt-helper")
+        self.assertEqual(self.run_ports(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
