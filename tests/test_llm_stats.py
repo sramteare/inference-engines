@@ -1772,6 +1772,162 @@ class LlmStatsPoolTest(unittest.TestCase):
                                         "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
 
 
+REDISCOVER_STUB = r"""#!/bin/sh
+if [ -e "__FAIL__" ]; then exit 1; fi
+cat "__LIST__"
+"""
+
+
+class RediscoverClock:
+    """A fake time module for the live view: the test advances t itself, so the 5 s rediscovery wait is exact."""
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return 1700000000.0 + self.t
+
+    def sleep(self, _seconds):
+        pass
+
+
+class LlmStatsRediscoverTest(unittest.TestCase):
+    """--rediscover: the live view asks llm-serve again every 5 s, so a server that stopped and another one
+    started on its port shows up without a restart. A stub llm-serve prints the "<port> <pid>" rows the test
+    wrote (and fails while a flag file exists); --gpus all plus a stub nvidia-smi keep the real machine's GPU
+    output out of every assertion, so no frame ever asks the real machine who listens on a port."""
+    GPUS_CSV = "0, 10, 1234, 97887, 60.5, 41\n"
+    PID_A, PID_B = 4001, 4002   # only ever compared to each other: no process with these pids is touched
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="llm-stats-rediscover-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        gpus = self.tmp / "gpus.csv"
+        gpus.write_text(self.GPUS_CSV)
+        nvidia = self.tmp / "nvidia-smi"
+        nvidia.write_text(MULTI_NVIDIA_STUB.replace("__GPUS__", str(gpus)))
+        nvidia.chmod(0o755)
+        self.listing = self.tmp / "ports.txt"
+        self.fail_flag = self.tmp / "fail"
+        self.stub = self.tmp / "llm-serve"
+        self.stub.write_text(REDISCOVER_STUB.replace("__FAIL__", str(self.fail_flag))
+                                             .replace("__LIST__", str(self.listing)))
+        self.stub.chmod(0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.tmp}{os.pathsep}{os.environ['PATH']}"   # frame()'s nvidia-smi too
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.a, self.b = self.serve(), self.serve()
+
+    def serve(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def load(self):
+        """The module in-process against stub A on --port, live view, on the clock the test advances."""
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("llm_stats_rediscover", str(SCRIPT))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("llm_stats_rediscover", loader))
+        loader.exec_module(mod)
+        mod.configure(mod.p.parse_args(["--port", str(self.a), "--host", "127.0.0.1", "--gpus", "all",
+                                      "--engine", "llamacpp", "--rediscover", str(self.stub)]))
+        mod.ONCE = False
+        self.clock = RediscoverClock()
+        mod.time = self.clock
+        self.list_servers((self.a, self.PID_A))
+        return mod
+
+    def list_servers(self, *rows):
+        """What the stub answers next: "<port> <pid>" rows; none at all means it found no server."""
+        self.listing.write_text("".join(f"{port} {pid}\n" for port, pid in rows))
+
+    def advance(self, seconds):
+        self.clock.t += seconds
+
+    def ports(self, mod):
+        return [t["PORT"] for t in mod.PORTS]
+
+    def test_a_new_server_on_another_port_takes_the_screen_over(self):
+        mod = self.load()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", mod.frame())
+        self.list_servers((self.b, self.PID_B))   # Qwen stopped, DeepSeek started in its place
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertNotIn(f"@ http://127.0.0.1:{self.a}", frame)
+        self.assertEqual(self.ports(mod), [self.b])
+
+    def test_earlier_than_five_seconds_nothing_is_rediscovered(self):
+        mod = self.load()
+        mod.frame()   # the first frame asks right away
+        self.list_servers((self.b, self.PID_B))
+        self.advance(2)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)   # the old target is still shown
+        self.assertNotIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertEqual(self.ports(mod), [self.a])
+
+    def test_a_new_pid_on_the_same_port_starts_a_fresh_target(self):
+        mod = self.load()
+        mod.frame()
+        old, old_tot = mod.PORTS[0], mod.PORTS[0]["TOT"]
+        self.list_servers((self.a, self.PID_B))   # the same port, another process holds it now
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIsNot(mod.PORTS[0], old)
+        self.assertIsNot(mod.PORTS[0]["TOT"], old_tot)   # no measured numbers carry across servers
+        self.assertEqual(self.ports(mod), [self.a])
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+
+    def test_the_same_pid_on_the_same_port_keeps_the_target_and_its_state(self):
+        mod = self.load()
+        mod.frame()
+        old, old_tot = mod.PORTS[0], mod.PORTS[0]["TOT"]
+        self.advance(5)
+        mod.frame()   # the same pid answers again: the very same dict, state and all
+        self.assertIs(mod.PORTS[0], old)
+        self.assertIs(mod.PORTS[0]["TOT"], old_tot)
+
+    def test_a_failing_discovery_changes_nothing(self):
+        mod = self.load()
+        mod.frame()
+        old = mod.PORTS[0]
+        self.list_servers((self.b, self.PID_B))
+        self.fail_flag.write_text("")
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIs(mod.PORTS[0], old)
+        self.assertEqual(self.ports(mod), [self.a])
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+
+    def test_nothing_listed_falls_back_to_the_ports_given_at_start(self):
+        mod = self.load()
+        mod.frame()
+        self.list_servers((self.b, self.PID_B))
+        self.advance(5)
+        mod.frame()
+        self.assertEqual(self.ports(mod), [self.b])
+        self.list_servers()   # llm-serve found no server: it falls back to the ports it was given
+        self.advance(5)
+        mod.frame()
+        self.assertEqual(self.ports(mod), [self.a])
+
+    def test_once_never_asks_the_llm_serve(self):
+        mod = self.load()
+        mod.ONCE = True   # one frame, no live view: the stub is never consulted
+        self.list_servers((self.b, self.PID_B))
+        self.advance(60)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+        self.assertNotIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertEqual(self.ports(mod), [self.a])
+
+
 class LlmStatsMultiPortTest(unittest.TestCase):
     """Several --port targets on one screen: one block per port in the order given, one blank line
     between the blocks, the footer once at the end. --gpus all plus a stub nvidia-smi printing a

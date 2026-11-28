@@ -1596,10 +1596,13 @@ class LlmServeStatsTest(unittest.TestCase):
     def test_discovers_every_pid_file_server_in_order(self):
         self.fake_server(9101)
         self.fake_server(9102)
-        self.assertEqual(self.run_stats(), ["--port", "9101", "--port", "9102"])
+        self.assertEqual(self.run_stats(),
+                         ["--port", "9101", "--port", "9102",
+                          "--rediscover", str(self.bin / "llm-serve")])
 
     def test_no_servers_falls_back_to_default_port(self):
-        self.assertEqual(self.run_stats(), ["--port", "8000"])
+        self.assertEqual(self.run_stats(),
+                         ["--port", "8000", "--rediscover", str(self.bin / "llm-serve")])
 
     def test_single_port_flag_skips_discovery(self):
         self.fake_server(9101)
@@ -1615,7 +1618,10 @@ class LlmServeStatsTest(unittest.TestCase):
 
     def test_extra_args_follow_the_ports(self):
         self.fake_server(9101)
-        self.assertEqual(self.run_stats("--once"), ["--port", "9101", "--once"])
+        self.assertEqual(
+            self.run_stats("--once"),
+            ["--port", "9101", "--rediscover", str(self.bin / "llm-serve"), "--once"],
+        )
 
     def test_remote_host_skips_discovery(self):
         self.fake_server(9101)
@@ -1630,7 +1636,8 @@ class LlmServeStatsTest(unittest.TestCase):
         self.fake_server(9102)
         self.assertEqual(
             self.run_stats("--host", "127.0.0.1"),
-            ["--port", "9101", "--port", "9102", "--host", "127.0.0.1"],
+            ["--port", "9101", "--port", "9102",
+             "--rediscover", str(self.bin / "llm-serve"), "--host", "127.0.0.1"],
         )
 
     def test_env_port_skips_discovery(self):
@@ -1640,6 +1647,32 @@ class LlmServeStatsTest(unittest.TestCase):
             self.run_stats(extra_env={"PORT": "9200"}),
             ["--port", "9200"],
         )
+
+    def run_ports(self):
+        # --ports the way run_stats runs --stats: the same env, so the same stub `ss`
+        env = {
+            "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "LOG_DIR": str(self.logs),
+        }
+        out = subprocess.run(
+            [str(self.bin / "llm-serve"), "--ports"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return out.stdout.splitlines()
+
+    def test_ports_prints_every_server_in_order_with_its_pid(self):
+        self.fake_server(9101)
+        self.fake_server(9102)
+        self.assertEqual(self.run_ports(),
+                         [f"9101 {self.procs[0].pid}", f"9102 {self.procs[1].pid}"])
+
+    def test_ports_prints_nothing_and_exits_0_when_no_server_runs(self):
+        self.assertEqual(self.run_ports(), [])
 
 
 if __name__ == "__main__":

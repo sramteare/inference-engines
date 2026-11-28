@@ -27,6 +27,7 @@ p.add_argument("--interval", type=float, default=1.0)
 p.add_argument("--once", action="store_true")
 p.add_argument("--engine", choices=["auto", "llamacpp", "basalt", "maya"], default="auto")
 p.add_argument("--gpus", type=gpus_arg, default="auto")
+p.add_argument("--rediscover", default=None)   # the llm-serve to ask for the running servers; none = never
 # parse_args() must NOT run at module level: importing the module under e.g. sys.argv = ["pytest", "-q"]
 # would exit with an argparse error. main() parses and calls configure(); these are just safe defaults.
 BASE = "http://localhost:8000"
@@ -40,6 +41,12 @@ GPU_FLAGS, GPU_FLAGS_AT = None, None   # basalt: last server_gpu_flags() result 
 HOST, PORT = "localhost", 8000  # parsed --host/--port: the auto-mode host check and the ss port
 PORTS = []                     # one state dict per --port target: configure() fills them, frame() renders each
 ONCE = False                   # --once: one frame, no live view (llm-serve --status uses it)
+REDISCOVER = None              # --rediscover: the llm-serve asked for the running servers (None = never)
+CFG_ENGINE = None              # --engine at start (None for auto): what a target for a new port gets
+CFG_AUTO = True                # --engine auto at start: a target for a new port may detect its engine
+INITIAL = []                   # the ports given at start: the fallback when llm-serve finds nothing
+LAST_DISCOVER = None           # monotonic time of the last --ports run (None = run on the first frame)
+PIDS = {}                      # port -> pid last seen on it: another pid on a port = another server
 STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
               "GPU_FLAGS", "GPU_FLAGS_AT", "TOT_PREV", "TOT")
 
@@ -66,7 +73,7 @@ def _store(st):
 def configure(a):
     """Apply parsed options to the module globals; called by main() when run as a script.
     Every --port gets its own state dict; the globals then hold the first target's state."""
-    global HOST, GPU_OPTION, PORTS, ONCE
+    global HOST, GPU_OPTION, PORTS, ONCE, REDISCOVER, CFG_ENGINE, CFG_AUTO, INITIAL, LAST_DISCOVER, PIDS
     HOST, GPU_OPTION, ONCE = a.host, a.gpus, a.once
     engine = None if a.engine == "auto" else a.engine
     auto = a.engine == "auto"
@@ -75,6 +82,9 @@ def configure(a):
         if not any(t["PORT"] == port for t in targets):
             targets.append(new_target(port, engine, auto))
     PORTS = targets
+    REDISCOVER, CFG_ENGINE, CFG_AUTO = a.rediscover, engine, auto
+    INITIAL = [t["PORT"] for t in targets]
+    LAST_DISCOVER, PIDS = None, {}   # the first frame of a live view asks right away
     _load(targets[0])
 
 
@@ -903,10 +913,50 @@ def render():
     return "\n".join(lines)
 
 
+def rediscover():
+    """Ask llm-serve (--rediscover) which servers are running now, so a server that stopped and another one
+    started in its place shows up without restarting the dashboard: at most every 5 s, and never in --once.
+    A port whose pid changed gets a fresh target (no measured numbers carry across servers), ports no longer
+    listed are dropped, and nothing listed at all falls back to the ports given at start, which is
+    llm-serve's own fallback. A failed run leaves every target as it is."""
+    global PORTS, LAST_DISCOVER, PIDS
+    if REDISCOVER is None or ONCE:
+        return
+    if LAST_DISCOVER is not None and time.monotonic() - LAST_DISCOVER < 5:
+        return
+    LAST_DISCOVER = time.monotonic()
+    try:
+        run = subprocess.run([REDISCOVER, "--ports"], capture_output=True, text=True, timeout=5)
+        if run.returncode != 0:
+            return
+    except Exception:
+        return
+    found, pids = [], {}
+    for line in run.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not (fields[0].isdigit() and fields[1].isdigit()):
+            continue   # a line that is not "<port> <pid>" says nothing about a server
+        port, pid = int(fields[0]), int(fields[1])
+        if port not in pids:   # one entry per port: the first line naming it wins
+            found.append(port)
+            pids[port] = pid
+    by_port = {t["PORT"]: t for t in PORTS}
+    ports = []
+    for port in (found or INITIAL):   # nothing listed: the ports given at start, no pid known for any
+        held = pids.get(port)
+        st = by_port.get(port)
+        # the same dict keeps what this server's frames already measured; a new pid on the port is a
+        # different server, so its target starts empty
+        ports.append(st if st is not None and PIDS.get(port) in (None, held)
+                     else new_target(port, CFG_ENGINE, CFG_AUTO))
+    PORTS, PIDS = ports, pids
+
+
 def frame():
     """One frame for every --port target: each target's block in order, one blank line between, and every
     distinct footer once, in the order first seen, at the very end. With one target this is byte-identical
     to render()'s output."""
+    rediscover()   # the live view follows the servers that start and stop while it runs
     if not PORTS:
         return render()
     blocks, footers = [], []

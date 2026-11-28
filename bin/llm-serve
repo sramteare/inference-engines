@@ -515,6 +515,15 @@ EOF
       do_status "$@"
       return 0
       ;;
+    # internal, used by llm-stats --rediscover: one "<port> <pid>" line per running
+    # server, in find_servers order; nothing when no server runs. Not in the help text.
+    --ports)
+      local -a TARGETS=() PORTS=() CMDS=()
+      local i
+      find_servers
+      for i in "${!TARGETS[@]}"; do echo "${PORTS[$i]} ${TARGETS[$i]}"; done
+      return 0
+      ;;
     --stats|stats)
       # Every running server on one screen, or exactly the --port N(s) given
       # (repeatable). Extra args go to llm-stats. No discovery when --port is
@@ -550,14 +559,17 @@ EOF
           *) REST+=("$1"); shift ;;
         esac
       done
-      local -a TARGETS=() PORTS=() CMDS=()
+      local -a TARGETS=() PORTS=() CMDS=() REDISCOVER_ARGS=()
       if (( ${#PORT_ARGS[@]} == 0 )) && [[ -z "$PORT_SET" ]] && (( ! REMOTE_HOST )); then
         find_servers
         for p in "${PORTS[@]}"; do PORT_ARGS+=(--port "$p"); done
+        # the live view asks this script again every 5 s, so a server that stopped and
+        # another one started in its place show up without restarting the dashboard
+        REDISCOVER_ARGS=(--rediscover "$ENGINES/bin/llm-serve")
       fi
       # no --port and no server found: today's default single-port behaviour
       if (( ${#PORT_ARGS[@]} == 0 )); then PORT_ARGS=(--port "$PORT"); fi
-      exec "$ENGINES/bin/llm-stats" "${PORT_ARGS[@]}" "${REST[@]}"
+      exec "$ENGINES/bin/llm-stats" "${PORT_ARGS[@]}" "${REDISCOVER_ARGS[@]}" "${REST[@]}"
       ;;
   esac
 
