@@ -39,15 +39,18 @@ GPU_CACHE, GPU_CACHE_AT = None, None   # auto mode: last server_gpus() result (N
 GPU_FLAGS, GPU_FLAGS_AT = None, None   # basalt: last server_gpu_flags() result (gpu-mode, --gpu list) and its time
 HOST, PORT = "localhost", 8000  # parsed --host/--port: the auto-mode host check and the ss port
 PORTS = []                     # one state dict per --port target: configure() fills them, frame() renders each
+ONCE = False                   # --once: one frame, no live view (llm-serve --status uses it)
 STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
-              "GPU_FLAGS", "GPU_FLAGS_AT")
+              "GPU_FLAGS", "GPU_FLAGS_AT", "TOT_PREV", "TOT")
 
 
 def new_target(port, engine, auto):
     """One target's per-port state: the globals render() works on, kept aside while another target renders."""
     return {"BASE": f"http://{HOST}:{port}", "PORT": port, "ENGINE": engine, "AUTO": auto,
             "LAST_DETECT": 0.0, "PREV": {}, "GPU_CACHE": None, "GPU_CACHE_AT": None,
-            "GPU_FLAGS": None, "GPU_FLAGS_AT": None}
+            "GPU_FLAGS": None, "GPU_FLAGS_AT": None,
+            "TOT_PREV": None, "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
+                                      "t0": None, "seen": set(), "pre_iv": []}}
 
 
 def _load(st):
@@ -63,8 +66,8 @@ def _store(st):
 def configure(a):
     """Apply parsed options to the module globals; called by main() when run as a script.
     Every --port gets its own state dict; the globals then hold the first target's state."""
-    global HOST, GPU_OPTION, PORTS
-    HOST, GPU_OPTION = a.host, a.gpus
+    global HOST, GPU_OPTION, PORTS, ONCE
+    HOST, GPU_OPTION, ONCE = a.host, a.gpus, a.once
     engine = None if a.engine == "auto" else a.engine
     auto = a.engine == "auto"
     targets = []
@@ -347,6 +350,9 @@ def bar(frac, width=30):
 
 
 PREV = {}
+TOT_PREV = None            # last total_sample(): (monotonic, wall, per-slot counts, prefill busy, decode busy)
+TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # all-slot tokens and busy seconds this view
+       "t0": None, "seen": set(), "pre_iv": []}   # view start wall time, reads counted, merged read windows
 
 
 def rate(m, tok_key, sec_key):
@@ -588,6 +594,59 @@ def maya_figures(eng, m):
     return (p_last, p_avg, pn, g_last, g_avg, gn, prompt, cached, out)
 
 
+def total_sample(slots):
+    """Basalt's measured all-slot generate rate over the last frame interval: tok/s, None when not measured.
+    Prefill's tokens and time come instead from the finished reads that the decoding slot rows report."""
+    # a read of a request that ends between two frames is never seen: it counts neither tokens nor time
+    global TOT_PREV
+    t, wall = time.monotonic(), time.time()
+    rows = ([r for r in slots if isinstance(r, dict) and r.get("is_processing") and "id" in r]
+            if isinstance(slots, list) else [])
+    if TOT["t0"] is None:
+        TOT["t0"] = wall   # the first frame: where this view's measurements start
+    for r in rows:   # a row reports its whole read (started, ttft_s, prompt_ms) only once the request decodes
+        if r.get("state") == "decoding" and all(is_num(r.get(k)) for k in
+                                                ("started", "ttft_s", "prompt_ms", "prompt_tokens")):
+            key = (r["id"], r["started"])
+            if key in TOT["seen"]:
+                continue
+            TOT["seen"].add(key)
+            end = r["started"] + r["ttft_s"]
+            if end < TOT["t0"]:   # the read ended before this view began: nothing of it was measured
+                continue
+            TOT["pre_tok"] += max(0, r["prompt_tokens"] - (r["reused"] if is_num(r["reused"]) else 0))
+            start = max(end - r["prompt_ms"] / 1000, TOT["t0"])   # the read's window inside the view
+            merged = []   # keep the read windows sorted and non-overlapping as they pile up
+            for a, b in sorted(TOT["pre_iv"] + [[start, end]]):
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            TOT["pre_iv"] = merged
+            TOT["pre_s"] = sum(b - a for a, b in TOT["pre_iv"])
+    cur = {r["id"]: (r.get("started"), r.get("state"), r.get("generated")) for r in rows}
+    dec_any = any(v[1] == "decoding" for v in cur.values())
+    gen_now = None
+    if TOT_PREV is not None:
+        pt, pwall, pcur, pdec = TOT_PREV
+        dt = t - pt
+        if 0 < dt <= 10:   # a longer gap = the view was paused: count neither tokens nor time
+            gsum = 0
+            for rid, (started, state, gen) in cur.items():
+                if rid in pcur and pcur[rid][0] == started:   # the same request as the previous frame
+                    pgen = pcur[rid][2]
+                    if is_num(gen) and is_num(pgen):
+                        gsum += max(0, gen - pgen)
+                elif is_num(started) and started >= pwall and is_num(gen):
+                    gsum += gen   # began inside this interval: all of it is new
+            TOT["gen_tok"] += gsum
+            if dec_any or pdec:
+                TOT["gen_s"] += dt
+                gen_now = gsum / dt
+    TOT_PREV = (t, wall, cur, dec_any)
+    return gen_now
+
+
 def render():
     global ENGINE, LAST_DETECT
     if AUTO and ENGINE is None:
@@ -612,6 +671,8 @@ def render():
         slots = get("/slots")
     except Exception:
         slots = []
+    if ENGINE == "basalt":
+        total_sample(slots)   # --once frames sample too: a single one just measures nothing
     if ctx is None and slots:
         ctx = slots[0].get("n_ctx")
 
@@ -680,6 +741,8 @@ def render():
                            lv.get("elapsed_s") if own else None, prog)
             if ln:
                 lines.append(ln)
+        else:
+            lines.append("Live       idle")   # static layout: Basalt's Live line never comes and goes
     pnow = gnow = None   # live rate overrides (Maya, Basalt): shown instead of "last" while a request runs
     psuf = gsuf = ""     # "in flight" suffixes, only ever set together with their override
     gsuf_k = ""          # Maya: compact generate suffix, used once the exact one would pass 80 columns
@@ -740,6 +803,20 @@ def render():
             f"{maya_count(out)} tok{gsuf_k}",
             f"{maya_count(out)}{gsuf_k}",
             gsuf_k.lstrip(", ")]))
+    elif ENGINE == "basalt":   # Basalt's live view shows all-slot totals it measures itself, not per-request sums
+        pl, pa = rate(m, "prompt_tokens_total", "prompt_seconds_total")
+        gl, ga = rate(m, "tokens_predicted_total", "tokens_predicted_seconds_total")
+        if ONCE:   # one frame measures nothing: keep Basalt's own per-request avg, named for what it is
+            p_avg, g_avg, a_lab = pa, ga, "avg/req"
+        else:
+            p_avg = TOT["pre_tok"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
+            g_avg = TOT["gen_tok"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
+            a_lab = "avg"
+        lines.append("Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
+                     + f"   ({num(m.get('prompt_tokens_total'))} tok, "
+                     f"{num(m.get('prompt_tokens_cached_total'))} cached{psuf})")
+        lines.append("Generate   " + fmt_rate(gl, g_avg, now=gnow, avg_label=a_lab)
+                     + f"   ({num(m.get('tokens_predicted_total'))} tok{gsuf})")
     else:
         lines.append("Prefill    " + fmt_rate(*rate(m, "prompt_tokens_total", "prompt_seconds_total"), now=pnow)
                      + f"   ({num(m.get('prompt_tokens_total'))} tok, "
@@ -751,6 +828,8 @@ def render():
         acc = sum(s["drafts_accepted"] for s in slots if s.get("drafts_accepted") is not None)
         if off or acc:
             lines.append(f"Draft (last req) accepted {acc}/{off}" + (f"  ({acc/off*100:.1f}%)" if off else ""))
+        else:
+            lines.append("Draft (last req) accepted -/-")   # static layout: never comes and goes
     else:
         d = m.get("spec_decode_num_draft_tokens_total")
         if d is not None:
@@ -813,8 +892,13 @@ def render():
     lines.append("-" * 72)
     # Maya's avg covers only the requests its list holds, not the server's whole uptime; the whole footer stays
     # inside 80 columns
-    footer = ("last = newest request, avg(N) = over the N listed. Ctrl+C to exit." if ENGINE == "maya"
-              else "last = most recent request, avg = since server start. Ctrl+C to exit.")
+    if ENGINE == "maya":
+        footer = "last = newest request, avg(N) = over the N listed. Ctrl+C to exit."
+    elif ENGINE == "basalt":
+        footer = ("now, avg = all slots; avg = while this view runs. Ctrl+C to exit." if not ONCE
+                  else "last = most recent request, avg/req = per request since start. Ctrl+C to exit.")
+    else:
+        footer = "last = most recent request, avg = since server start. Ctrl+C to exit."
     lines.append(footer)
     return "\n".join(lines)
 

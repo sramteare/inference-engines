@@ -1071,8 +1071,8 @@ class LlmStatsHeaderTest(unittest.TestCase):
                           "   basalt 0.4.1, Q4_K_XL, kv fp16",
               "llamacpp": "llama.cpp @ http://127.0.0.1:{port}   model: llama-test   ctx: 4096"}
     GOLDEN_RATES = {
-        "basalt": {"Prefill": "Prefill    last        - tok/s   avg   1520.0 tok/s   (3800 tok, 1200 cached)",
-                   "Generate": "Generate   last        - tok/s   avg     60.0 tok/s   (900 tok)"},
+        "basalt": {"Prefill": "Prefill    last        - tok/s   avg/req   1520.0 tok/s   (3800 tok, 1200 cached)",
+                   "Generate": "Generate   last        - tok/s   avg/req     60.0 tok/s   (900 tok)"},
         "llamacpp": {"Prefill": "Prefill    last        - tok/s   avg   2000.0 tok/s   (5000 tok, - cached)",
                      "Generate": "Generate   last        - tok/s   avg     60.0 tok/s   (900 tok)"},
     }
@@ -1090,7 +1090,7 @@ class LlmStatsHeaderTest(unittest.TestCase):
 
     def test_basalt_header_unchanged(self):
         out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
-        self.assertNotIn("Live", out.stdout)
+        self.assertIn("Live       idle", out.stdout)   # static layout: the Live line stays, idle here
 
     def test_llamacpp_header_unchanged(self):
         out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
@@ -1108,14 +1108,17 @@ class LlmStatsHeaderTest(unittest.TestCase):
             self.assertEqual(rate_line(out.stdout, prefix), golden)
 
     def test_footer_unchanged_for_basalt_and_llamacpp(self):
-        # only Maya's footer changed: the others still claim the avg spans the server's whole uptime
-        for handler in (BasaltHandler, LlamaCppHandler):
+        # Maya's footer names its listed-request window and Basalt's --once one names the per-request avg;
+        # only llama.cpp still claims the avg spans the server's whole uptime
+        want = {BasaltHandler: "last = most recent request, avg/req = per request since start. Ctrl+C to exit.",
+                LlamaCppHandler: "last = most recent request, avg = since server start. Ctrl+C to exit."}
+        for handler, footer in want.items():
             server = serve(handler)
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
             out = run_stats(server.server_address[1])
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertIn("last = most recent request, avg = since server start. Ctrl+C to exit.", out.stdout)
+            self.assertIn(footer, out.stdout)
             self.assertNotIn("Maya lists", out.stdout)
 
 
@@ -1149,7 +1152,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertEqual(live_line(out), "Live       thinking     104.7 tok/s  elapsed  129.9 s"
                                          "  generated 10403/64000 tok")
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     104.7 tok/s   avg        - tok/s   (0 tok, +10403 in flight)")
+                         "Generate   now     104.7 tok/s   avg/req        - tok/s   (0 tok, +10403 in flight)")
         self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last        - tok/s"))
 
     def test_reading_live_line_shortens_phase(self):
@@ -1178,7 +1181,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
 
     def test_reading_prefill_counts_cache_until_basalt_reports_it(self):
         out = self.run_live(self.READ, [self.READ_ROW])   # reused None: prefill_done includes the cached prefix
-        self.assertEqual(rate_line(out, "Prefill"), "Prefill    now    1800.5 tok/s   avg        - tok/s"
+        self.assertEqual(rate_line(out, "Prefill"), "Prefill    now    1800.5 tok/s   avg/req        - tok/s"
                                                     "   (0 tok, 0 cached, 8192/23499 read incl. cached)")
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last        - tok/s"))
 
@@ -1203,7 +1206,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertNotIn("elapsed", line)
         self.assertIn("210.0 tok/s", line)
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     210.0 tok/s   avg        - tok/s   (0 tok, +5000 in flight)")
+                         "Generate   now     210.0 tok/s   avg/req        - tok/s   (0 tok, +5000 in flight)")
         self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "))
 
     def test_one_busy_of_several_slots_uses_its_row(self):
@@ -1218,9 +1221,9 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
             self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "), (live, out))
             self.assertNotIn("in flight", out)
 
-    def test_idle_has_no_live_line(self):
+    def test_idle_shows_the_static_idle_live_line(self):
         out = self.run_live({"state": "idle", "tok_s": None})
-        self.assertNotIn("Live", out)
+        self.assertEqual(live_line(out), "Live       idle")   # static layout: the line never comes and goes
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "))
 
 
@@ -1304,6 +1307,199 @@ SS_STUB = r"""#!/bin/sh
 [ -f "__SS__" ] || exit 1
 cat "__SS__"
 """
+
+
+class TotalBasaltServer(HTTPServer):
+    slots = []           # the /slots list the test mutates between frames
+    live = {}            # the /metrics live block the test mutates between frames
+
+
+class TotalBasaltHandler(StubHandler):
+    # a Basalt stub whose /slots list and /metrics live block the test controls between frames
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 524288}}]},
+            "/metrics": {"engine": BASALT_ENGINE, "live": self.server.live,
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class TotalClock:
+    """A fake time module for the dashboard: the test advances t and wall itself, so frame intervals are exact."""
+    def __init__(self, t=1000.0, wall=1700000000.0):
+        self.t, self.wall = t, wall
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return self.wall
+
+
+class LlmStatsBasaltTotalTest(unittest.TestCase):
+    """Basalt's all-slot Prefill/Generate totals the dashboard measures itself: a live view against a stub
+    whose /slots rows the test mutates between frames, on a hand-driven clock so every interval is exact."""
+    GEN = {"state": "generating", "slots": {"active": 2}, "queued": 0}
+    LIVE_FOOTER = "now, avg = all slots; avg = while this view runs. Ctrl+C to exit."
+    ONCE_FOOTER = "last = most recent request, avg/req = per request since start. Ctrl+C to exit."
+
+    def serve(self):
+        server = TotalBasaltServer(("127.0.0.1", 0), TotalBasaltHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def load(self):
+        """The module in-process against the stub, --engine basalt, live view, on the test's own clock."""
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        self.server = self.serve()
+        loader = SourceFileLoader("llm_stats_basalt_total", str(SCRIPT))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("llm_stats_basalt_total", loader))
+        loader.exec_module(mod)
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(self.server.server_address[1])]))
+        mod.ONCE = False
+        self.clock = TotalClock()
+        mod.time = self.clock   # render()'s and total_sample()'s clock: the test says when a frame happens
+        return mod
+
+    def frame(self, mod, slots, live, advance=1.0):
+        """One frame: the test mutates the stub, moves the clock on by advance seconds, and renders."""
+        self.server.slots = slots
+        self.server.live = live
+        self.clock.t += advance
+        self.clock.wall += advance
+        return mod.render()
+
+    @staticmethod
+    def dec(sid, started, generated):
+        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "decoding",
+                "started": started, "generated": generated}
+
+    @staticmethod
+    def pre(sid, started, done, reused=None):
+        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "prefill",
+                "started": started, "prefill_done": done, "reused": reused, "generated": 0}
+
+    def test_two_decoding_slots_measured_avg_matches_live_total(self):
+        mod = self.load()
+        w = self.clock.wall
+        out = self.frame(mod, [self.dec(0, w, 100), self.dec(1, w, 50)], {**self.GEN, "tok_s": 350.0})
+        self.assertIn("avg        - tok/s", rate_line(out, "Generate"))   # the first frame measures nothing
+        self.frame(mod, [self.dec(0, w, 300), self.dec(1, w, 200)], {**self.GEN, "tok_s": 350.0})
+        out = self.frame(mod, [self.dec(0, w, 500), self.dec(1, w, 350)], {**self.GEN, "tok_s": 350.0})
+        # 700 tokens over the 2 measured seconds = 350.0: Basalt's live tok_s is the same all-slot total
+        self.assertTrue(rate_line(out, "Generate").startswith(
+            "Generate   now     350.0 tok/s   avg    350.0 tok/s"), rate_line(out, "Generate"))
+
+    def test_gap_over_ten_seconds_counts_neither_tokens_nor_time(self):
+        mod = self.load()
+        w = self.clock.wall
+        self.frame(mod, [self.dec(0, w, 100)], self.GEN)
+        self.frame(mod, [self.dec(0, w, 300)], self.GEN)   # +1 s: 200 tok / 1 s
+        out = self.frame(mod, [self.dec(0, w, 900)], self.GEN, advance=11.0)   # the view was paused
+        self.assertEqual((mod.TOT["gen_tok"], mod.TOT["gen_s"]), (200, 1.0))
+        self.assertIn("avg    200.0 tok/s", rate_line(out, "Generate"))   # the avg is exactly where it was
+
+    def test_new_request_adds_all_generated_old_started_adds_nothing(self):
+        mod = self.load()
+        w = self.clock.wall
+        self.frame(mod, [self.dec(0, w, 40)], self.GEN)   # request A started at this frame's wall time
+        self.frame(mod, [self.dec(0, self.clock.wall, 120)], self.GEN)   # B began inside the last interval
+        self.assertEqual(mod.TOT["gen_tok"], 120)   # B is new: its whole count, not a difference
+        out = self.frame(mod, [self.dec(0, w, 500)], self.GEN)   # a started older than the previous frame
+        self.assertEqual(mod.TOT["gen_tok"], 120)   # it began before the view: nothing of it is counted
+        self.assertIn("avg     60.0 tok/s", rate_line(out, "Generate"))   # 120 tok over 2 busy seconds
+
+    def rd(self, sid, started, ttft, ms, prompt, reused=None):
+        # a decoding row reports its finished read: window [started + ttft - ms, started + ttft]
+        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "decoding",
+                "started": started, "generated": 0, "ttft_s": ttft, "prompt_ms": ms,
+                "prompt_tokens": prompt, "reused": reused}
+
+    def test_two_overlapping_reads_avg_the_union_window(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        t0 = self.clock.wall
+        a = self.rd(0, t0, 2.0, 2000.0, 10000)   # read [t0, t0+2], nothing cached
+        b = self.rd(1, t0 + 1.5, 1.5, 1500.0, 8000, 4000)   # read [t0+1.5, t0+3], half cached
+        self.frame(mod, [a, b], self.GEN)
+        out = self.frame(mod, [a, b], self.GEN)   # seen once: the second frame counts nothing again
+        self.assertEqual(mod.TOT["pre_tok"], 14000)   # 10000 + (8000 - 4000): the cache is never "read"
+        self.assertAlmostEqual(mod.TOT["pre_s"], 3.0)   # the union [t0, t0+3] of the two overlapping windows
+        self.assertIn("avg   4666.7 tok/s", rate_line(out, "Prefill"))   # 14000 tok over 3.0 s
+
+    def test_one_read_seen_in_three_frames_counted_once(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        t0 = self.clock.wall
+        row = self.rd(0, t0, 1.0, 1000.0, 3000, 500)   # read [t0, t0+1], 500 cached
+        self.frame(mod, [row], self.GEN)
+        self.frame(mod, [row], self.GEN)
+        out = self.frame(mod, [row], self.GEN)
+        self.assertEqual((mod.TOT["pre_tok"], mod.TOT["pre_s"]), (2500, 1.0))   # counted at the first sighting
+        self.assertIn("avg   2500.0 tok/s", rate_line(out, "Prefill"))   # 2500 fresh tok over the 1.0 s read
+
+    def test_read_ended_before_the_first_frame_counts_nothing(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0, its wall time
+        t0 = self.clock.wall
+        out = self.frame(mod, [self.rd(0, t0 - 2.0, 0.5, 500.0, 5000)], self.GEN)   # read ended at t0 - 1.5
+        self.assertEqual((mod.TOT["pre_tok"], mod.TOT["pre_s"], mod.TOT["pre_iv"]), (0, 0.0, []))
+        self.assertIn("avg        - tok/s", rate_line(out, "Prefill"))   # nothing measured yet
+
+    def test_first_frame_dashes_both_avgs_and_shows_the_live_footer(self):
+        mod = self.load()
+        w = self.clock.wall
+        out = self.frame(mod, [self.dec(0, w, 10), self.pre(1, w, 500)], {**self.GEN, "tok_s": 12.0})
+        for prefix in ("Prefill", "Generate"):
+            self.assertIn("avg        - tok/s", rate_line(out, prefix))   # nothing measured yet
+        self.assertEqual(out.splitlines()[-1], self.LIVE_FOOTER)
+
+    def test_once_labels_avg_per_request_and_shows_its_footer(self):
+        server = self.serve()
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": False}]
+        out = run_stats(server.server_address[1])   # a single frame can measure nothing
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for prefix in ("Prefill", "Generate"):
+            self.assertIn("avg/req", rate_line(out.stdout, prefix))
+        self.assertEqual(out.stdout.splitlines()[-1], self.ONCE_FOOTER)
+
+    def test_idle_and_busy_runs_have_the_same_line_count(self):
+        server = self.serve()
+        port = server.server_address[1]
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": False}]
+        idle = run_stats(port)   # --once: no live view, but the static Live and Draft lines stay
+        self.assertEqual(idle.returncode, 0, idle.stderr)
+        self.assertIn("Live       idle", idle.stdout)
+        self.assertIn("Draft (last req) accepted -/-", idle.stdout)
+        server.live = {"state": "generating", "phase": "writing", "tok_s": 40.0,
+                       "elapsed_s": 1.0, "generated": 40, "max_tokens": 512}
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": True, "state": "decoding",
+                         "started": 1700000000.0, "generated": 40, "max_tokens": 512,
+                         "drafts_offered": 8, "drafts_accepted": 6}]
+        busy = run_stats(port)
+        self.assertEqual(busy.returncode, 0, busy.stderr)
+        self.assertIn("Draft (last req) accepted 6/8", busy.stdout)
+        self.assertNotIn("Live       idle", busy.stdout)
+        self.assertEqual(len(idle.stdout.splitlines()), len(busy.stdout.splitlines()),
+                         f"idle:\n{idle.stdout}\nbusy:\n{busy.stdout}")
+
+    def test_llamacpp_once_has_no_avg_per_request_and_its_old_footer(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("avg/req", out.stdout)
+        self.assertEqual(out.stdout.splitlines()[-1],
+                         "last = most recent request, avg = since server start. Ctrl+C to exit.")
 
 
 class LlmStatsGpuTest(unittest.TestCase):
@@ -1583,6 +1779,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
     GPUS_CSV = ("0, 10, 1234, 97887, 60.5, 41\n"
                 "1, 99, 89498, 97887, 300.2, 61\n")
     FOOTER = "last = most recent request, avg = since server start. Ctrl+C to exit."
+    BASALT_FOOTER = "now, avg = all slots; avg = while this view runs. Ctrl+C to exit."
     MAYA_FOOTER = "last = newest request, avg(N) = over the N listed. Ctrl+C to exit."
     CLEAR = "\033[H\033[2J"
 
@@ -1723,11 +1920,11 @@ class LlmStatsMultiPortTest(unittest.TestCase):
         basalt = self.serve_handler(BasaltHandler)
         maya = self.serve_handler(MayaHandler, MayaServer)
         frame = self.load_frames_module(basalt, maya).frame()
-        self.assertEqual(frame.splitlines()[-2:], [self.FOOTER, self.MAYA_FOOTER])
-        self.assertEqual(frame.count(self.FOOTER), 1)   # the block itself no longer carries it
+        self.assertEqual(frame.splitlines()[-2:], [self.BASALT_FOOTER, self.MAYA_FOOTER])
+        self.assertEqual(frame.count(self.BASALT_FOOTER), 1)   # the block itself no longer carries it
         self.assertEqual(frame.count(self.MAYA_FOOTER), 1)
         frame = self.load_frames_module(maya, basalt).frame()   # order follows the blocks, not the engine
-        self.assertEqual(frame.splitlines()[-2:], [self.MAYA_FOOTER, self.FOOTER])
+        self.assertEqual(frame.splitlines()[-2:], [self.MAYA_FOOTER, self.BASALT_FOOTER])
         self.assertEqual(frame.count("Ctrl+C to exit."), 2)
 
     def test_frame_prints_one_footer_for_two_same_engine_servers(self):
@@ -1735,7 +1932,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
                                         self.serve_handler(BasaltHandler)).frame()
         self.assertIn("Basalt @", frame)
         self.assertEqual(frame.count("Ctrl+C to exit."), 1)
-        self.assertEqual(frame.splitlines()[-1], self.FOOTER)
+        self.assertEqual(frame.splitlines()[-1], self.BASALT_FOOTER)   # in-process frame(): the live footer
 
 
 if __name__ == "__main__":
