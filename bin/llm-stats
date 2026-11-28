@@ -59,7 +59,8 @@ def new_target(port, engine, auto):
             "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
                     "gen_show": 0.0, "pre_show": 0.0, "t0": None, "done": set(), "base": {},
                     "gen_iv": [], "pre_iv": [], "gen_s_done": 0.0, "pre_s_done": 0.0,
-                    "prev_cut": None, "prev_wall": None, "prev_row_keys": set(), "open": {}}}
+                    "prev_cut": None, "prev_wall": None, "prev_row_keys": set(), "open": {},
+                    "slots_wall": None}}
 
 
 def _load(st):
@@ -368,6 +369,7 @@ TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # finished toke
        "done": set(), "base": {},   # counted request keys, running requests' tokens from before the view
        "gen_iv": [], "pre_iv": [],   # merged busy windows not yet folded into the seconds below
        "gen_s_done": 0.0, "pre_s_done": 0.0,   # busy seconds of the windows folded out of those lists
+       "slots_wall": None,   # the wall of the last frame whose /slots read succeeded
        "prev_cut": None, "prev_wall": None, "prev_row_keys": set(), "open": {}}   # the previous frame's
        # fold bound, wall and row keys: no later window starts before them, and a base survives one missing
        # frame; open: processing rows seen and not yet finished, (id, started) -> last-seen wall time
@@ -679,6 +681,7 @@ def total_sample(slots, records):
     wall = time.time()
     rows = ([r for r in slots if isinstance(r, dict) and r.get("is_processing") and "id" in r]
             if isinstance(slots, list) else [])
+    slots_ok = isinstance(slots, list) and any(isinstance(r, dict) and "id" in r for r in slots)
     recs = [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
     if TOT["t0"] is None:
         TOT["t0"] = wall   # the first frame: where this view's measurements start
@@ -759,16 +762,17 @@ def total_sample(slots, records):
     if isinstance(records, list):   # a /metrics body with no requests list says nothing about what ended:
         TOT["done"].intersection_update(rec_keys)   # pruning to empty would recount every record next frame
     TOT["base"] = {k: v for k, v in TOT["base"].items() if k in row_keys or k in TOT["prev_row_keys"]}
-    # windows ending before the bound can never overlap a later one: a later frame's windows start no
-    # earlier than a start counted this frame, the started of a still-open row (open holds every processing
-    # row seen and not yet finished, until its record lands or 600 s pass unseen) or the last
-    # frame's wall (a request that started and finished between the reads was in neither list). The bound
-    # is this frame's own minimum, so it cannot drag itself down forever: a window folds once this frame's
-    # bound and the previous frame's bound both lie beyond its end; while no bound exists yet, nothing folds
+    # windows ending before the bound can never overlap a later one: a later frame's windows start no earlier
+    # than a start counted this frame, the started of a still-open row (open holds every processing row seen
+    # and not yet finished, until its record lands or 600 s pass unseen) or the wall of the last frame whose
+    # /slots read succeeded (a request that started after it can be in neither list for any number of frames).
+    # The bound is this frame's own minimum, so it cannot drag itself down forever: a window folds once this
+    # frame's bound and the previous frame's bound both lie beyond its end; while no bound exists yet, nothing
+    # folds
     TOT["open"] = {k: seen for k, seen in TOT.get("open", {}).items() if wall - seen < 600}
     starts.extend(k[1] for k in TOT.get("open", {}))   # every open row holds its started, frame or no frame
-    if TOT["prev_wall"] is not None:
-        starts.append(TOT["prev_wall"])
+    if TOT["prev_wall"] is not None:   # a failed read lifts nothing: its wall says nothing about starts
+        starts.append(TOT.get("slots_wall") if TOT.get("slots_wall") is not None else t0)
     frame_cut = min(starts) if starts else None
     if TOT["prev_wall"] is None:
         cut = -math.inf   # the first frame: no bound has ever existed, nothing may fold
@@ -777,6 +781,8 @@ def total_sample(slots, records):
     else:
         cut = TOT["prev_cut"]
     TOT["prev_cut"], TOT["prev_wall"], TOT["prev_row_keys"] = frame_cut, wall, row_keys
+    if slots_ok:   # this read listed every slot, busy or idle: its wall holds the bound until one fails
+        TOT["slots_wall"] = wall
     TOT["gen_iv"], TOT["gen_s_done"] = _fold(TOT["gen_iv"], TOT["gen_s_done"], cut)
     TOT["pre_iv"], TOT["pre_s_done"] = _fold(TOT["pre_iv"], TOT["pre_s_done"], cut)
     TOT["gen_s"] = TOT["gen_s_done"] + sum(b - a for a, b in _merge_windows(TOT["gen_iv"], gen_tmp_iv))
@@ -820,6 +826,7 @@ def render():
         slots = get("/slots")
     except Exception:
         slots = []
+    slots = slots if isinstance(slots, list) else []   # a null body failed the read: render as idle
     if ENGINE == "basalt":
         total_sample(slots, (eng or {}).get("requests"))   # --once frames sample too: a single one just measures nothing
     if ctx is None and slots:

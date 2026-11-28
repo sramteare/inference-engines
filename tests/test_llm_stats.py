@@ -1647,11 +1647,12 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         # ever pull it down until nothing folded again. A 0.5 s request finishes every 3 s for 300 s, the
         # windows never merge, and a bound that stops moving would leave gen_iv holding all 100 of them
         mod = self.load()
-        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        idle = [{"id": 0, "n_ctx": 524288, "is_processing": False}]   # a read that works: the wall may lift
+        self.frame(mod, idle, self.GEN)   # the first frame only sets t0
         t0 = self.clock.wall
         for f in range(1, 301):
             recs = [self.rec(0, t0 + f - 0.5, 0.0, 0.5, 10)] if f % 3 == 0 else None
-            self.frame(mod, [], self.GEN, records=recs)
+            self.frame(mod, idle, self.GEN, records=recs)
         self.assertLessEqual(len(mod.TOT["gen_iv"]), 3)
         self.assertEqual(mod.TOT["gen_tok"], 1000)
         self.assertAlmostEqual(mod.TOT["gen_s"], 50.0, delta=0.01)   # 100 disjoint windows of 0.5 s
@@ -1696,8 +1697,9 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
                  records=[self.rec(1, 1011.0, 0.0, 2.0, 80)])
         self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
         self.assertEqual(mod.TOT.get("gen_s_done", 0.0), 0.0)   # the open key holds the bound at 1006
+        idle = [{"id": 2, "n_ctx": 524288, "is_processing": False}]   # working reads: the wall may lift
         for _ in range(5):   # 503 s without a sighting at 1513: still open, still holding the bound
-            self.frame(mod, [], self.GEN, advance=100.0)
+            self.frame(mod, idle, self.GEN, advance=100.0)
             self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
         self.frame(mod, [], self.GEN, advance=100.0)   # t = 1613: unseen for 603 s: the key leaves open
         self.assertNotIn((0, 1006.0), mod.TOT.get("open", {}))
@@ -1751,6 +1753,31 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         self.assertNotIn("avg/req", out.stdout)
         self.assertEqual(out.stdout.splitlines()[-1],
                          "last = most recent request, avg = since server start. Ctrl+C to exit.")
+
+    def test_slots_outage_of_four_frames_holds_the_fold_bound(self):
+        # /slots fails for four frames: the request that starts at 1100.2 is in no read until the outage
+        # ends, so only the wall of the last read that worked may hold the fold bound: R0's window must
+        # not fold at the stale outage walls below its end of 1101.5 while R1's later window overlaps it
+        for outage in (None, []):   # a null /slots body, and a read that lost every one of its rows
+            mod = self.load()
+            self.clock.wall = self.clock.t = 1089.0   # 1 s frames from 1090 on the test's own clock
+            idle0 = {"id": 0, "n_ctx": 524288, "is_processing": False}
+            idle1 = {"id": 1, "n_ctx": 524288, "is_processing": False}
+            r0 = self.rec(0, 1095.0, 0.0, 6.5, 650)   # decode [1095, 1101.5], listed from frame 1102 on
+            r1 = self.rec(1, 1100.2, 0.0, 19.8, 1980)   # decode [1100.2, 1120], listed from frame 1121
+            for t in range(1090, 1122):
+                recs = ([r0] if t >= 1102 else []) + ([r1] if t >= 1121 else [])
+                if 1101 <= t <= 1104:
+                    slots = outage   # the outage frames: no slot of either kind is readable
+                elif 1095 <= t <= 1100:
+                    slots = [self.dcf(0, 1095.0, 100.0 * (t - 1095.0), 0.0), idle1]
+                elif 1105 <= t <= 1120:
+                    slots = [idle0, self.dcf(1, 1100.2, 100.0 * (t - 1100.2), 0.0)]
+                else:
+                    slots = [idle0, idle1]
+                self.frame(mod, slots, self.GEN, records=recs)
+            self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 25.0, places=6)   # the union [1095, 1120]
+            self.assertAlmostEqual(mod.TOT.get("gen_show", 0.0), 2630.0, places=6)
 
 
 class DetailBasaltServer(HTTPServer):
