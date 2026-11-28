@@ -834,6 +834,8 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         # GPU_MODE overrides the default
         model = self.dry_run_config("qwen", GPUS="0,1", GPU_MODE="peer")["models"][0]
         self.assertEqual(model["gpu-mode"], "peer")
+        model = self.dry_run_config("qwen", GPUS="0,1", GPU_MODE="pool")["models"][0]
+        self.assertEqual(model["gpu-mode"], "pool")
 
     def test_qwen_parallel_default(self):
         if shutil.which("jq") is None:
@@ -1124,7 +1126,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertFalse(self.logs.exists())
 
     def test_invalid_gpu_mode_refuses_before_starting(self):
-        # GPU_MODE must be peer or split; tensor, x and the empty string all
+        # GPU_MODE must be peer, split or pool; tensor, x and the empty string all
         # refuse before the GPU wait or any start (also under DRY_RUN). GPUS is
         # multi-card here, so the mode value itself is what the regex rejects.
         basalt_dir = self.tmp / "basalt-dir"
@@ -1152,7 +1154,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                                          GPU_MODE=bad, DRY_RUN=dry, **extra)
                     self.assertEqual(out.returncode, 1, f"{profile} {bad!r} dry={dry}: "
                                                         f"{out.stdout}{out.stderr}")
-                    self.assertIn("GPU_MODE must be peer or split", out.stderr)
+                    self.assertIn("GPU_MODE must be peer, split or pool", out.stderr)
                     self.assertNotIn(MARKER, out.stdout)
         self.assertFalse(self.logs.exists())
 
@@ -1187,6 +1189,25 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                     self.assertIn("GPU_MODE needs GPUS with two or more cards", out.stderr)
                     self.assertNotIn(MARKER, out.stdout)
         self.assertFalse(self.logs.exists())
+
+    def test_gpu_mode_pool_deepseek_refuses(self):
+        # pool is for qwen only: deepseek with GPU_MODE=pool on two cards is
+        # refused before any start (also under DRY_RUN).
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        self.write_holders()
+        out = self.run_serve(free_port(), profile="deepseek", GPUS="0,1",
+                             GPU_MODE="pool", DRY_RUN="1", BASALT_DS_DIR=str(ds_dir),
+                             BASALT_DS_PYTHON=str(ds_python))
+        self.assertEqual(out.returncode, 1, f"{out.stdout}{out.stderr}")
+        self.assertIn("GPU_MODE=pool is for qwen only", out.stderr)
+        self.assertNotIn(MARKER, out.stdout)
 
     def test_qwen_conversation_cache(self):
         if shutil.which("jq") is None:

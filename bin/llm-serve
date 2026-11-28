@@ -185,8 +185,9 @@ Environment overrides:
                      deepseek-maya: on / dynamic (default, both mean on) or off. Other profiles ignore it.
   GPUS=LIST          qwen and deepseek: the cards Basalt uses, nvidia-smi numbers, the first is the
                      main card (default: 0 for qwen, 0,1 for deepseek); 0 = one card; all = every visible card.
-  GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer or split, needed when GPUS names two or more cards
-                     or is all (default: split for qwen, peer for deepseek); refused when GPUS is a single card
+  GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer, split or pool, needed when GPUS names two or
+                     more cards or is all (default: split for qwen, peer for deepseek); refused when GPUS is a
+                     single card; pool (qwen only): a full copy of the model on each card
   PARALLEL=N         qwen: batch slots, 1-8 (default 1); above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
@@ -707,8 +708,12 @@ EOF
   # for Flash-Next, whose main card holds every expert.
   if [[ "$PROFILE" == qwen || "$PROFILE" == deepseek ]]; then
     if [[ -n "$GPU_MODE_SET" ]]; then
-      if [[ ! "$GPU_MODE" =~ ^(peer|split)$ ]]; then
-        echo "llm-serve: GPU_MODE must be peer or split (got: $GPU_MODE)" >&2
+      if [[ ! "$GPU_MODE" =~ ^(peer|split|pool)$ ]]; then
+        echo "llm-serve: GPU_MODE must be peer, split or pool (got: $GPU_MODE)" >&2
+        return 1
+      fi
+      if [[ "$GPU_MODE" == pool && "$PROFILE" == deepseek ]]; then
+        echo "llm-serve: GPU_MODE=pool is for qwen only" >&2
         return 1
       fi
       if [[ "$GPUS" != *,* && "$GPUS" != all ]]; then
