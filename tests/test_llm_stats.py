@@ -1471,6 +1471,111 @@ exit 1
 """
 
 
+class PoolBasaltServer(HTTPServer):
+    engine = {}          # the /metrics "engine" block the test sets
+    slots = []           # the /slots list the test sets
+
+
+class PoolBasaltHandler(StubHandler):
+    # a Basalt stub whose /metrics engine block and /slots list are set per test
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": self.server.engine, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsPoolTest(unittest.TestCase):
+    """A Basalt --gpu-mode pool server: the header names the mode and its GPUs, and every slot line
+    is labelled with the GPU its card sits on. The stub ss, nvidia-smi and fake /proc machinery are
+    LlmStatsGpuTest's methods by reference, not by subclassing: its tests must not run a second time."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    POOL = ["basalt", "--serve", "--model", "m", "--gpu", "0,1", "--gpu-mode", "pool"]
+
+    def cmdline(self, pid, argv):
+        """Write the pid's cmdline in the fake /proc: argv NUL-joined, as the kernel writes it."""
+        (self.proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+    def serve(self, engine, slots):
+        server = PoolBasaltServer(("127.0.0.1", 0), PoolBasaltHandler)
+        server.engine = engine
+        server.slots = slots
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    @staticmethod
+    def rows(cards):
+        return [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0, "card": c}
+                for i, c in enumerate(cards)]
+
+    def pool_run(self, argv, engine_extra, slots):
+        """One frame against a pool stub: the fake /proc holds listener 4000, who leads the session whose
+        child 4001 is the basalt engine; argv None leaves that child without any readable cmdline."""
+        port = self.serve({"version": "0.5.7", "quant": "Q4_K_XL", "kv": "int8", **engine_extra}, slots)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4001, GPU-BBBB\n")
+        if argv is not None:
+            self.cmdline(4001, argv)
+        out = self.run_dash(port, "--engine", "basalt")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def assert_slot_prefixes(self, stdout, prefixes):
+        lines = [ln for ln in stdout.splitlines() if ln.startswith("Slot ")]
+        self.assertEqual(len(lines), len(prefixes), stdout)
+        for ln, prefix in zip(lines, prefixes):
+            self.assertTrue(ln.startswith(prefix), f"{ln!r} does not start with {prefix!r}")
+
+    def test_pool_header_and_slot_labels(self):
+        out = self.pool_run(self.POOL, {}, self.rows([0, 0, 1, 1]))
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
+        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
+                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+
+    def test_pool_labels_follow_the_gpu_order(self):
+        # --gpu 1,0: card 0 is physical GPU 1 and card 1 is GPU 0
+        argv = ["basalt", "--serve", "--model", "m", "--gpu", "1,0", "--gpu-mode", "pool"]
+        out = self.pool_run(argv, {}, self.rows([0, 0, 1, 1]))
+        self.assert_slot_prefixes(out, ["Slot 0 (GPU 1) ", "Slot 1 (GPU 1) ",
+                                        "Slot 2 (GPU 0) ", "Slot 3 (GPU 0) "])
+
+    def test_pool_cards_from_engine_slot_cards(self):
+        # /slots rows without a card field: the engine block's slot_cards names every slot's card
+        out = self.pool_run(self.POOL, {"slot_cards": "0,0,1,1"},
+                            [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
+                             for i in range(4)])
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
+        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
+                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+
+    def test_one_card_server_stays_unlabelled(self):
+        out = self.pool_run(["basalt", "--serve", "--model", "m", "--gpu", "0"], {}, self.rows([0, 0]))
+        head = out.splitlines()[0]
+        self.assertTrue(head.endswith("kv int8"), head)   # header byte-identical: no gpu-mode, no GPUs
+        self.assertNotIn("gpu-mode", out)
+        self.assertNotIn("(GPU", out)
+        self.assert_slot_prefixes(out, ["Slot 0     ", "Slot 1     "])
+
+    def test_pool_without_cmdline_labels_with_card_numbers(self):
+        # no cmdline file to read: the header stays plain, the slots are labelled with their card numbers
+        out = self.pool_run(None, {}, self.rows([0, 0, 1, 1]))
+        self.assertNotIn("gpu-mode", out.splitlines()[0])
+        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
+                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+
+
 class LlmStatsMultiPortTest(unittest.TestCase):
     """Several --port targets on one screen: one block per port in the order given, one blank line
     between the blocks, the footer once at the end. --gpus all plus a stub nvidia-smi printing a

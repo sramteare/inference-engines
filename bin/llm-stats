@@ -36,15 +36,18 @@ AUTO = True                    # only auto mode may re-detect the engine after s
 LAST_DETECT = 0.0              # monotonic time of the last detect() in auto mode
 GPU_OPTION = "auto"            # --gpus: "auto", "all" or a list of card indices
 GPU_CACHE, GPU_CACHE_AT = None, None   # auto mode: last server_gpus() result (None = every card) and its time
+GPU_FLAGS, GPU_FLAGS_AT = None, None   # basalt: last server_gpu_flags() result (gpu-mode, --gpu list) and its time
 HOST, PORT = "localhost", 8000  # parsed --host/--port: the auto-mode host check and the ss port
 PORTS = []                     # one state dict per --port target: configure() fills them, frame() renders each
-STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT")
+STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
+              "GPU_FLAGS", "GPU_FLAGS_AT")
 
 
 def new_target(port, engine, auto):
     """One target's per-port state: the globals render() works on, kept aside while another target renders."""
     return {"BASE": f"http://{HOST}:{port}", "PORT": port, "ENGINE": engine, "AUTO": auto,
-            "LAST_DETECT": 0.0, "PREV": {}, "GPU_CACHE": None, "GPU_CACHE_AT": None}
+            "LAST_DETECT": 0.0, "PREV": {}, "GPU_CACHE": None, "GPU_CACHE_AT": None,
+            "GPU_FLAGS": None, "GPU_FLAGS_AT": None}
 
 
 def _load(st):
@@ -275,6 +278,40 @@ def server_gpus(port):
         return None
 
 
+def server_gpu_flags(port):
+    """(gpu-mode, --gpu list) as strings, read from the --gpu-mode and --gpu tokens of the server
+    processes' own cmdlines under LLM_STATS_PROC; (None, None) when nothing is found or on any error.
+    Never calls nvidia-smi."""
+    try:
+        out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"],
+                             capture_output=True, text=True, timeout=3).stdout
+        m = re.search(r"pid=(\d+)", out)
+        if not m:
+            return None, None
+        proc_root = os.environ.get("LLM_STATS_PROC", "/proc")
+        mode = gpus = None
+        for pid in sorted(_server_pids(proc_root, int(m.group(1)))):
+            try:
+                with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as f:
+                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            except OSError:
+                continue
+            for i, tok in enumerate(argv):
+                if mode is None:
+                    if tok == "--gpu-mode" and i + 1 < len(argv):
+                        mode = argv[i + 1]
+                    elif tok.startswith("--gpu-mode="):
+                        mode = tok.split("=", 1)[1]
+                if gpus is None:
+                    if tok == "--gpu" and i + 1 < len(argv):
+                        gpus = argv[i + 1]
+                    elif tok.startswith("--gpu="):
+                        gpus = tok.split("=", 1)[1]
+        return mode, gpus
+    except Exception:
+        return None, None
+
+
 def gpu_indices():
     """Which cards gpu() shows for --gpus and the current port; None = every card. auto refreshes server_gpus()
     at most every 5 s like LAST_DETECT does, so its None ("cannot tell") is cached too."""
@@ -289,6 +326,18 @@ def gpu_indices():
         GPU_CACHE_AT = time.monotonic()
         GPU_CACHE = server_gpus(PORT)
     return GPU_CACHE
+
+
+def gpu_flags():
+    """The basalt server on PORT: (gpu-mode, --gpu list), (None, None) on a remote host or when it
+    cannot tell; like gpu_indices the cached result refreshes at most every 5 s."""
+    global GPU_FLAGS, GPU_FLAGS_AT
+    if HOST not in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return None, None
+    if GPU_FLAGS_AT is None or time.monotonic() - GPU_FLAGS_AT >= 5:
+        GPU_FLAGS_AT = time.monotonic()
+        GPU_FLAGS = server_gpu_flags(PORT)
+    return GPU_FLAGS if GPU_FLAGS is not None else (None, None)
 
 
 def bar(frac, width=30):
@@ -568,10 +617,14 @@ def render():
 
     lines = []
     head = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: {model}   ctx: {ctx if ctx else '-'}"
+    gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
+        mode, gpus = gpu_flags()
         extra = ", ".join(x for x in [f"basalt {e['version']}" if e.get("version") else "",
-                                      e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else ""] if x)
+                                      e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else "",
+                                      f"gpu-mode {mode}" if mode else "",
+                                      f"GPUs {gpus}" if mode and gpus else ""] if x)
         head += f"   {extra}" if extra else ""
     elif ENGINE == "maya":
         e = (eng or {}).get("engine") or {}
@@ -705,6 +758,24 @@ def render():
             lines.append(f"Draft      accepted {int(acc)}/{int(d)}" + (f"  ({acc/d*100:.1f}%)" if d else ""))
 
     now = time.monotonic()
+    gpu_label, gpu_list = False, None   # basalt pool: label every slot with the GPU its card sits on
+    if ENGINE == "basalt":
+        raw = ((eng or {}).get("engine") or {}).get("slot_cards")
+        raw = raw.split(",") if isinstance(raw, str) else []
+        for i, s in enumerate(slots):
+            c = s.get("card")
+            if isinstance(c, bool) or not isinstance(c, int):   # no usable card: fall back to slot_cards
+                try:
+                    c = int(raw[i])
+                except (IndexError, ValueError):
+                    c = None
+            s["card"] = c
+        gpu_label = len({s["card"] for s in slots if s["card"] is not None}) >= 2
+        if gpu_label and gpus:
+            try:
+                gpu_list = [int(x) for x in gpus.split(",")]
+            except ValueError:
+                gpu_list = None
     for s in slots:
         sid = s.get("id", 0)
         n_ctx = s.get("n_ctx", 0) or 1
@@ -733,7 +804,10 @@ def render():
                 if dec >= pdec and now > pt:
                     live = f"  gen now {(dec - pdec) / (now - pt):6.1f} tok/s"
             PREV[key] = (dec, now)
-        lines.append(f"Slot {sid}     {state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
+        c = s.get("card") if gpu_label else None
+        g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
+        prefix = f"Slot {sid} (GPU {g}) " if gpu_label else f"Slot {sid}     "
+        lines.append(f"{prefix}{state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
 
     lines.extend(gpu(gpu_indices()).splitlines())
     lines.append("-" * 72)
