@@ -7,10 +7,12 @@ lines), never from client-side timing.  Standard library only.
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +32,18 @@ FOLLOWUPS = (
     "Now add error handling for bad input.",
     "Add two more unit tests for edge cases.",
     "Summarise the design in three sentences.",
+)
+
+CODE_TASKS = (
+    "In bench/loadtest.py, add a --seed option that makes the filler prompt depend on it. Show the full changed functions and a unit test.",
+    "Refactor the log parsing in bench/loadtest.py (parse_done and parse_live) into one small class with the same behaviour. Show the full code.",
+    "Write a pytest test module for the Target class in bench/loadtest.py covering every error message it raises.",
+)
+
+CODE_FOLLOWUPS = (
+    "Now apply the same change to the tests and show the diff.",
+    "Fix the failing edge case where the input is empty; show only the changed function.",
+    "Rename the new helper to something clearer and show every place it changes.",
 )
 
 DONE_RE = re.compile(r"\bs(\d+)\s+done\b")
@@ -66,7 +80,88 @@ class Target:
         self.log = ":".join(parts[1:-2])
 
 
-def build_prompt(session_index, ctx_tokens):
+def _code_files_from_git(root):
+    try:
+        proc = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    rel_paths = []
+    for raw in proc.stdout.split(b"\0"):
+        rel = raw.decode("utf-8", "replace")
+        if rel.startswith("bench/results/"):
+            continue
+        if rel.endswith(".py") or rel.endswith(".sh") or rel == "bin/llm-serve":
+            rel_paths.append(rel)
+    rel_paths.sort()
+    return rel_paths
+
+
+def collect_code_files(code_dir):
+    root = os.path.abspath(code_dir)
+    rel_paths = _code_files_from_git(root)
+    if rel_paths is None:
+        skip_names = {".git", ".venv", "__pycache__"}
+        rel_paths = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+            if rel_dir == ".":
+                rel_dir = ""
+            dirnames[:] = [d for d in dirnames if d not in skip_names]
+            if rel_dir == "bench":
+                dirnames[:] = [d for d in dirnames if d != "results"]
+            for fn in filenames:
+                rel = fn if rel_dir == "" else rel_dir + "/" + fn
+                if rel.endswith(".py") or rel.endswith(".sh") or rel == "bin/llm-serve":
+                    rel_paths.append(rel)
+        rel_paths.sort()
+    contents = []
+    for rel in rel_paths:
+        try:
+            with open(os.path.join(root, *rel.split("/")), "r", encoding="utf-8", errors="replace") as fh:
+                contents.append((rel, fh.read()))
+        except OSError:
+            continue
+    return contents
+
+
+def build_code_system(session_index, ctx_tokens, code_dir):
+    intro = "You are a coding assistant working in this repository. Here are the files:\n"
+    files = collect_code_files(code_dir)
+    if not files:
+        return intro
+    n = len(files)
+    start = (session_index * 7) % n
+    limit = ctx_tokens * 4
+    parts = []
+    total = 0
+    k = 0
+    while total < limit:
+        rel, content = files[(start + k) % n]
+        header = "=== " + rel + " ===\n"
+        block = header + content + "\n"
+        if total + len(block) > limit:
+            room = limit - total
+            cut = room - len(header)
+            if cut >= 0:
+                block = header + content[:cut]
+            else:
+                block = header[:room]
+            parts.append(block)
+            total += len(block)
+            break
+        parts.append(block)
+        total += len(block)
+        k += 1
+    return intro + "".join(parts)
+
+
+def build_prompt(session_index, ctx_tokens, prompt_set="notes", code_dir=None):
+    if prompt_set == "code":
+        system = build_code_system(session_index, ctx_tokens, code_dir)
+        user = CODE_TASKS[session_index % 3]
+        return system, user
     x = session_index * 7919 + 1
     words = []
     for _ in range(ctx_tokens):
@@ -110,11 +205,13 @@ def chat(port, model, system, user, max_tokens, session_id):
     }
 
 
-def session_worker(session, barrier, prompt, max_tokens, label, results):
+def session_worker(session, barrier, prompt, max_tokens, label, results, stamps=None):
     i = session["index"]
     try:
         barrier.wait(timeout=120)
+        released = time.monotonic()
         system, user = prompt
+        sent = time.monotonic()
         res = chat(
             session["port"],
             session["model"],
@@ -123,8 +220,12 @@ def session_worker(session, barrier, prompt, max_tokens, label, results):
             max_tokens,
             f"{label}-s{i}",
         )
+        done = time.monotonic()
         res["session"] = i
         res["target"] = session["tidx"]
+        res["client_total_s"] = done - sent
+        if stamps is not None:
+            stamps[i] = (released, done)
         results[i] = res
     except Exception as exc:
         results[i] = {
@@ -243,6 +344,18 @@ def median(vals):
     return statistics.median(vals) if vals else None
 
 
+def percentile(vals, pct):
+    if not vals:
+        return None
+    ordered = sorted(vals)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
 def fmt(v, suffix="", spec="g"):
     return "n/a" if v is None else f"{v:{spec}}{suffix}"
 
@@ -272,6 +385,7 @@ def run_round(rnum, targets, sessions, prompts, args):
             offsets.append(0)
 
     results = [None] * len(sessions)
+    stamps = [None] * len(sessions)
     barrier = threading.Barrier(len(sessions))
     threads = [
         threading.Thread(
@@ -283,6 +397,7 @@ def run_round(rnum, targets, sessions, prompts, args):
                 args.max_tokens,
                 args.label,
                 results,
+                stamps,
             ),
         )
         for s in sessions
@@ -292,8 +407,14 @@ def run_round(rnum, targets, sessions, prompts, args):
     for th in threads:
         th.join()
 
+    stamp_pairs = [st for st in stamps if st]
+    if stamp_pairs:
+        round_wall = max(d for _, d in stamp_pairs) - min(r for r, _ in stamp_pairs)
+    else:
+        round_wall = None
     rec = {
         "round": rnum,
+        "round_wall_s": round_wall,
         "valid": not reasons,
         "invalid_reasons": list(reasons),
         "targets": [],
@@ -537,6 +658,7 @@ def turn_record(session, turn, start, end, res=None, error=None):
         "slot": None,
         "start_s": start,
         "end_s": end,
+        "client_total_s": end - start,
         "prompt_tokens": None,
         "completion_tokens": None,
         "finish_reason": None,
@@ -558,7 +680,8 @@ def turn_record(session, turn, start, end, res=None, error=None):
 
 
 def turn_worker(
-    session, barrier, prompt, max_tokens, label, turns, think_s, run_start, results
+    session, barrier, prompt, max_tokens, label, turns, think_s, run_start, results,
+    followups,
 ):
     i = session["index"]
     system, user = prompt
@@ -596,7 +719,7 @@ def turn_worker(
             recs.append(turn_record(session, n, start, end, res=res))
             messages = messages + [
                 {"role": "assistant", "content": res["content"]},
-                {"role": "user", "content": FOLLOWUPS[(n - 1) % 3]},
+                {"role": "user", "content": followups[(n - 1) % 3]},
             ]
         except Exception as exc:
             end = time.monotonic() - run_start
@@ -664,6 +787,7 @@ def run_turns_round(rnum, targets, sessions, prompts, args):
             offsets.append(0)
 
     think_s = args.think_s if args.think_s is not None else 0.0
+    followups = CODE_FOLLOWUPS if args.prompt_set == "code" else FOLLOWUPS
     results = [None] * len(sessions)
     barrier = threading.Barrier(len(sessions))
     run_start = time.monotonic()
@@ -680,6 +804,7 @@ def run_turns_round(rnum, targets, sessions, prompts, args):
                 think_s,
                 run_start,
                 results,
+                followups,
             ),
         )
         for s in sessions
@@ -803,15 +928,20 @@ def run_turns_round(rnum, targets, sessions, prompts, args):
 
 def run_turns_mode(targets, sessions, prompts, args):
     think_s = args.think_s if args.think_s is not None else 0.0
+    started_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    run_t0 = time.monotonic()
     round_recs = [
         run_turns_round(r, targets, sessions, prompts, args)
         for r in range(1, args.rounds + 1)
     ]
+    wall_s = time.monotonic() - run_t0
+    ended_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
     valid = [rc for rc in round_recs if rc["valid"]]
     invalid = [rc for rc in round_recs if not rc["valid"]]
     print("=== FINAL SUMMARY ===")
     print(f"valid rounds: {len(valid)}  invalid rounds: {len(invalid)}")
+    print(f"run wall: {fmt(wall_s)} s")
 
     aggs = [rc["aggregate_tps"] for rc in valid if rc["aggregate_tps"] is not None]
     agg_med = median(aggs)
@@ -869,19 +999,36 @@ def run_turns_mode(targets, sessions, prompts, args):
             ]
             nttft_med = median(nttft)
             nreused_med = median(nreused)
+            nct = [
+                turn["client_total_s"]
+                for turn in nts
+                if turn.get("client_total_s") is not None
+            ]
+            nct_med = median(nct)
+            nct_p90 = percentile(nct, 90)
             entry["per_turn"][str(n)] = {
                 "ttft_median": nttft_med,
                 "reused_tokens_median": nreused_med,
+                "client_total_median": nct_med,
+                "client_total_p90": nct_p90,
             }
             print(
                 f"  t{n}: ttft median {fmt(nttft_med, 's')}, reused median "
                 f"{fmt(nreused_med)}"
             )
+            print(
+                f"  t{n}: client_total median {fmt(nct_med, 's')}, p90 "
+                f"{fmt(nct_p90, 's')}"
+            )
         summary_targets[str(t.port)] = entry
 
     out = {
         "label": args.label,
+        "prompt_set": args.prompt_set,
         "mode": "turns",
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "wall_s": wall_s,
         "ctx_tokens": args.ctx_tokens,
         "max_tokens": args.max_tokens,
         "turns": args.turns,
@@ -943,6 +1090,17 @@ def main(argv=None):
         default=None,
         help="agent-turn mode: sleep between one session's turns",
     )
+    ap.add_argument(
+        "--prompt-set",
+        choices=["notes", "code"],
+        default="notes",
+        help="prompt set: notes (word-salad, default) or code (real repo files)",
+    )
+    ap.add_argument(
+        "--code-dir",
+        default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        help="root directory to read source files from for --prompt-set code",
+    )
     args = ap.parse_args(argv)
 
     if args.think_s is not None and args.turns is None:
@@ -967,7 +1125,10 @@ def main(argv=None):
             sessions.append(
                 {"index": len(sessions), "tidx": ti, "port": t.port, "model": t.model}
             )
-    prompts = [build_prompt(s["index"], args.ctx_tokens) for s in sessions]
+    prompts = [
+        build_prompt(s["index"], args.ctx_tokens, args.prompt_set, args.code_dir)
+        for s in sessions
+    ]
     print(
         "targets: "
         + ", ".join(
@@ -979,15 +1140,20 @@ def main(argv=None):
     if args.turns is not None:
         return run_turns_mode(targets, sessions, prompts, args)
 
+    started_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    run_t0 = time.monotonic()
     round_recs = [
         run_round(r, targets, sessions, prompts, args)
         for r in range(1, args.rounds + 1)
     ]
+    wall_s = time.monotonic() - run_t0
+    ended_at = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
     valid = [rc for rc in round_recs if rc["valid"]]
     invalid = [rc for rc in round_recs if not rc["valid"]]
     print("=== FINAL SUMMARY ===")
     print(f"valid rounds: {len(valid)}  invalid rounds: {len(invalid)}")
+    print(f"run wall: {fmt(wall_s)} s")
 
     summary_targets = {}
     pool_parts = []
@@ -1033,6 +1199,18 @@ def main(argv=None):
         )
         print(f"  acc median: {fmt(entry['acc_median'], '%')}")
         print(f"  hit median: {fmt(entry['hit_median'], '%')}")
+        client_totals = [
+            res["client_total_s"]
+            for rc in valid
+            for res in rc["targets"][ti]["responses"]
+            if res.get("client_total_s") is not None
+        ]
+        entry["client_total_median"] = median(client_totals)
+        entry["client_total_max"] = max(client_totals) if client_totals else None
+        print(
+            f"  client_total: median {fmt(entry['client_total_median'], 's')}, "
+            f"max {fmt(entry['client_total_max'], 's')}"
+        )
 
     pool_rounds = [rc["pool_total"] for rc in valid if rc["pool_total"] is not None]
     pool_total = median(pool_rounds)
@@ -1055,6 +1233,10 @@ def main(argv=None):
 
     out = {
         "label": args.label,
+        "prompt_set": args.prompt_set,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "wall_s": wall_s,
         "ctx_tokens": args.ctx_tokens,
         "max_tokens": args.max_tokens,
         "rounds": args.rounds,

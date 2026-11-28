@@ -1,9 +1,13 @@
 """loadtest.py against a stub OpenAI-compatible server (agent-turn mode)."""
 
 import contextlib
+import datetime
+import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -286,6 +290,202 @@ class LoadtestTest(unittest.TestCase):
                 MOD.main(self.base_args("--think-s", "0.1"))
         self.assertEqual(caught.exception.code, 2)
         self.assertIn("--think-s requires --turns", stderr.getvalue())
+
+    GOLDEN_NOTES_SHA256 = {
+        0: "11d023556c0007215f497e1855875587fbd424f386cd4b02b730deab89d2ee50",
+        1: "a6da6c5a80fde7c2bd51ca2174be5738901b973c1b323aa9591c64717c5711d3",
+        2: "d55d6d40106876f4fdfe0bdcf2aeb274f1b04e85f54c71487dec7479a0c151d7",
+    }
+
+    def make_code_dir(self, files):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for rel, body in files.items():
+            p = os.path.join(d, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "w", encoding="utf-8").write(body)
+        return d
+
+    def test_default_prompt_set_is_byte_identical_to_baseline(self):
+        for i, expected in self.GOLDEN_NOTES_SHA256.items():
+            system, user = MOD.build_prompt(i, 64)
+            digest = hashlib.sha256((system + "\x00" + user).encode("utf-8")).hexdigest()
+            self.assertEqual(digest, expected, "session %d" % i)
+
+    def test_code_set_deterministic_headers_and_rotation(self):
+        d = self.make_code_dir({"a.py": "a\n", "b.py": "b\n", "c.py": "c\n", "d.py": "d\n"})
+        s0 = MOD.build_prompt(0, 60, "code", d)
+        s1 = MOD.build_prompt(1, 60, "code", d)
+        self.assertEqual(s0, MOD.build_prompt(0, 60, "code", d))
+        self.assertIn("=== a.py ===", s0[0])
+        self.assertTrue(
+            s0[0].startswith(
+                "You are a coding assistant working in this repository. "
+                "Here are the files:\n"
+            )
+        )
+        self.assertNotEqual(s0[0], s1[0])
+        self.assertEqual(s1[1], MOD.CODE_TASKS[1])
+
+    def test_code_set_reaches_length_with_wraparound(self):
+        d = self.make_code_dir({"f1.py": "a\n", "f2.py": "b\n", "f3.py": "c\n"})
+        system = MOD.build_prompt(0, 100, "code", d)[0]
+        self.assertGreaterEqual(len(system), 100 * 4)
+        self.assertGreater(system.count("=== f1.py ==="), 1)
+
+    def test_code_set_skips_excluded_dirs_and_reads_llm_serve(self):
+        files = {"keep.py": "keepme\n", "bin/llm-serve": "servebin\n", ".git/x.py": "gitsecret\n", ".venv/x.py": "venvsecret\n", "pkg/__pycache__/x.py": "cachesecret\n", "bench/results/x.py": "ressecret\n"}
+        system = MOD.build_prompt(0, 5000, "code", self.make_code_dir(files))[0]
+        self.assertIn("=== keep.py ===", system)
+        self.assertIn("=== bin/llm-serve ===", system)
+        for bad in (".git", ".venv", "__pycache__", "bench/results", "gitsecret", "venvsecret", "cachesecret", "ressecret"):
+            self.assertNotIn(bad, system)
+
+    def test_code_set_git_dir_uses_only_tracked_files(self):
+        d = self.make_code_dir(
+            {
+                "a.py": "alpha\n",
+                "b.py": "beta\n",
+                "c.sh": "gamma\n",
+                "untracked.py": "untrackedsecret\n",
+                "bench/results/x/r.py": "ressecret\n",
+            }
+        )
+        big = os.path.join(d, "big_untracked")
+        os.makedirs(big)
+        for i in range(200):
+            with open(os.path.join(big, "u%03d.py" % i), "w", encoding="utf-8") as fh:
+                fh.write("x" * 512 + "\n")
+        for cmd in (["git", "init", "-q"], ["git", "add", "a.py", "b.py", "c.sh", "bench/results/x/r.py"]):
+            subprocess.run(cmd, cwd=d, capture_output=True, check=True)
+        rels = [rel for rel, _ in MOD.collect_code_files(d)]
+        self.assertEqual(rels, ["a.py", "b.py", "c.sh"])
+        system = MOD.build_prompt(0, 2000, "code", d)[0]
+        self.assertIn("=== a.py ===", system)
+        self.assertNotIn("untrackedsecret", system)
+        self.assertNotIn("big_untracked", system)
+        self.assertNotIn("ressecret", system)
+
+    def test_code_set_non_git_dir_falls_back_to_walk(self):
+        d = self.make_code_dir(
+            {"plain.py": "plain\n", "sub/mod.sh": "mod\n", "skip.txt": "no\n"}
+        )
+        rels = [rel for rel, _ in MOD.collect_code_files(d)]
+        self.assertEqual(rels, ["plain.py", "sub/mod.sh"])
+
+    def test_code_set_file_text_is_exactly_ctx_times_four(self):
+        d = self.make_code_dir(
+            {"one.py": "one\n", "two.py": "two\n", "three.py": "three\n"}
+        )
+        intro = (
+            "You are a coding assistant working in this repository. "
+            "Here are the files:\n"
+        )
+        for ctx in (100, 2000):
+            system = MOD.build_prompt(0, ctx, "code", d)[0]
+            self.assertTrue(system.startswith(intro))
+            self.assertEqual(len(system), len(intro) + ctx * 4, "ctx %d" % ctx)
+        wide = self.make_code_dir({"wide.py": "w" * 100 + "\n"})
+        system = MOD.build_prompt(0, 100, "code", wide)[0]
+        self.assertEqual(len(system), len(intro) + 400)
+        self.assertIn("=== wide.py ===", system)
+        self.assertTrue(system.endswith("w" * 30))
+        self.assertFalse(system.endswith("w" * 31))
+
+    def test_unknown_prompt_set_is_rejected(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as caught:
+                MOD.main(self.base_args("--prompt-set", "banana"))
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("invalid choice", err.getvalue())
+
+    def test_default_run_records_prompt_set_notes(self):
+        out_path = os.path.join(self.tmp.name, "out.json")
+        rc, stdout = self.run_main(self.base_args("--json", out_path))
+        self.assertEqual(rc, 0, stdout)
+        self.assertEqual(self.read_json(out_path)["prompt_set"], "notes")
+
+    def test_code_prompt_set_in_turns_mode_uses_code_followups(self):
+        files = {"one.py": "one\n", "two.py": "two\n", "three.py": "three\n"}
+        out_path = os.path.join(self.tmp.name, "out.json")
+        rc, stdout = self.run_main(self.base_args("--turns", "3", "--prompt-set", "code", "--code-dir", self.make_code_dir(files), "--json", out_path))
+        self.assertEqual(rc, 0, stdout)
+        data = self.read_json(out_path)
+        self.assertEqual(data["prompt_set"], "code")
+        self.assertTrue(data["round_records"][0]["valid"], stdout)
+        for sid in (f"{self.LABEL}-s0", f"{self.LABEL}-s1"):
+            recs = self.requests_for(sid)
+            self.assertEqual(len(recs), 3)
+            self.assertIn("=== ", recs[0]["messages"][0]["content"])
+            for i in range(2):
+                self.assertEqual(recs[i + 1]["messages"][-1]["content"], MOD.CODE_FOLLOWUPS[i % 3])
+
+
+    def test_plain_mode_records_wall_clock_times(self):
+        out_path = os.path.join(self.tmp.name, "out.json")
+        rc, stdout = self.run_main(self.base_args("--json", out_path))
+        self.assertEqual(rc, 0, stdout)
+        data = self.read_json(out_path)
+        started = datetime.datetime.fromisoformat(data["started_at"])
+        ended = datetime.datetime.fromisoformat(data["ended_at"])
+        self.assertIsNotNone(started.tzinfo)
+        self.assertIsNotNone(ended.tzinfo)
+        self.assertLessEqual(started, ended)
+        self.assertGreater(data["wall_s"], 0.0)
+        self.assertLessEqual(
+            (ended - started).total_seconds(), data["wall_s"] + 2.0
+        )
+        round_rec = data["round_records"][0]
+        self.assertTrue(round_rec["valid"], stdout)
+        self.assertGreater(round_rec["round_wall_s"], 0.0)
+        self.assertLessEqual(round_rec["round_wall_s"], data["wall_s"])
+        totals = []
+        for trec in round_rec["targets"]:
+            for res in trec["responses"]:
+                self.assertIn("client_total_s", res)
+                self.assertGreater(res["client_total_s"], 0.0)
+                self.assertNotIn("client_ttft_s", res)
+                totals.append(res["client_total_s"])
+        self.assertEqual(len(totals), 2)
+        self.assertLessEqual(max(totals), round_rec["round_wall_s"])
+        self.assertIn("client_total: median", stdout)
+        self.assertIn("run wall:", stdout)
+        entry = data["summary"]["targets"][str(self.port)]
+        self.assertIsNotNone(entry["client_total_median"])
+        self.assertIsNotNone(entry["client_total_max"])
+
+    def test_turns_mode_records_wall_clock_times(self):
+        out_path = os.path.join(self.tmp.name, "out.json")
+        rc, stdout = self.run_main(
+            self.base_args("--turns", "2", "--json", out_path)
+        )
+        self.assertEqual(rc, 0, stdout)
+        data = self.read_json(out_path)
+        self.assertEqual(data["mode"], "turns")
+        started = datetime.datetime.fromisoformat(data["started_at"])
+        ended = datetime.datetime.fromisoformat(data["ended_at"])
+        self.assertIsNotNone(started.tzinfo)
+        self.assertLessEqual(started, ended)
+        self.assertGreater(data["wall_s"], 0.0)
+        round_rec = data["round_records"][0]
+        self.assertTrue(round_rec["valid"], stdout)
+        self.assertEqual(len(round_rec["turns"]), 4)
+        for turn in round_rec["turns"]:
+            self.assertIn("client_total_s", turn)
+            self.assertGreater(turn["client_total_s"], 0.0)
+            self.assertNotIn("client_ttft_s", turn)
+            self.assertEqual(turn["ttft"], 0.4)
+        per_target = data["summary"]["targets"][str(self.port)]
+        for n in ("1", "2"):
+            per_turn = per_target["per_turn"][n]
+            self.assertIsNotNone(per_turn["client_total_median"])
+            self.assertIsNotNone(per_turn["client_total_p90"])
+            self.assertLessEqual(
+                per_turn["client_total_median"], per_turn["client_total_p90"]
+            )
+            self.assertIn("t%s: client_total median" % n, stdout)
+            self.assertIn("t%s: ttft median" % n, stdout)
+        self.assertIn("run wall:", stdout)
 
 
 if __name__ == "__main__":
