@@ -26,6 +26,12 @@ TASKS = (
     "Write a Python asyncio web crawler limited to one domain, with a concurrency limit, retries and tests.",
 )
 
+FOLLOWUPS = (
+    "Now add error handling for bad input.",
+    "Add two more unit tests for edge cases.",
+    "Summarise the design in three sentences.",
+)
+
 DONE_RE = re.compile(r"\bs(\d+)\s+done\b")
 READ_RE = re.compile(r"\]\s*s(\d+)\s+read\s")
 PP_RE = re.compile(r"\bpp=(\d+)/(\d+)c\b")
@@ -35,6 +41,7 @@ HIT_RE = re.compile(r"\bhit=([\d.]+)%")
 PCIE_RE = re.compile(r"\bpcie=([\d.]+)%")
 LIVE_SLOT_RE = re.compile(r"\bs(\d+)\s+tg=(\d+)/(\d+)(?:\s+([\d.]+)t/s)?")
 LIVE_TOTAL_RE = re.compile(r"\btotal\s+([\d.]+)t/s")
+TTFT_RE = re.compile(r"\bttft=([\d.]+)s\b")
 
 DONE_WAIT_S = 10.0
 POLL_S = 0.25
@@ -485,6 +492,423 @@ def run_round(rnum, targets, sessions, prompts, args):
     return rec
 
 
+def chat_messages(port, model, messages, max_tokens, session_id):
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    payload = json.dumps(
+        {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.6,
+            "max_tokens": max_tokens,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-session-id": session_id,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+        body = json.loads(resp.read().decode("utf-8", "replace"))
+    usage = body.get("usage") or {}
+    choices = body.get("choices") or [{}]
+    first = choices[0] if choices else {}
+    message = first.get("message") or {}
+    content = message.get("content")
+    if content is None:
+        content = ""
+    return {
+        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "finish_reason": first.get("finish_reason"),
+        "model": body.get("model"),
+        "content": content,
+    }
+
+
+def turn_record(session, turn, start, end, res=None, error=None):
+    rec = {
+        "session": session["index"],
+        "turn": turn,
+        "target": session["tidx"],
+        "port": session["port"],
+        "slot": None,
+        "start_s": start,
+        "end_s": end,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "finish_reason": None,
+        "error": error,
+        "prompt_read": None,
+        "reused_tokens": None,
+        "generated_tokens": None,
+        "tps": None,
+        "ttft": None,
+        "acc": None,
+        "hit": None,
+        "raw": None,
+    }
+    if res is not None:
+        rec["prompt_tokens"] = res["prompt_tokens"]
+        rec["completion_tokens"] = res["completion_tokens"]
+        rec["finish_reason"] = res["finish_reason"]
+    return rec
+
+
+def turn_worker(
+    session, barrier, prompt, max_tokens, label, turns, think_s, run_start, results
+):
+    i = session["index"]
+    system, user = prompt
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    recs = []
+    results[i] = recs
+    try:
+        barrier.wait(timeout=120)
+    except Exception as exc:
+        now = time.monotonic() - run_start
+        recs.append(
+            turn_record(
+                session,
+                1,
+                now,
+                now,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        )
+        return
+    for n in range(1, turns + 1):
+        start = time.monotonic() - run_start
+        try:
+            res = chat_messages(
+                session["port"],
+                session["model"],
+                messages,
+                max_tokens,
+                f"{label}-s{i}",
+            )
+            end = time.monotonic() - run_start
+            recs.append(turn_record(session, n, start, end, res=res))
+            messages = messages + [
+                {"role": "assistant", "content": res["content"]},
+                {"role": "user", "content": FOLLOWUPS[(n - 1) % 3]},
+            ]
+        except Exception as exc:
+            end = time.monotonic() - run_start
+            recs.append(
+                turn_record(
+                    session, n, start, end, error=f"{type(exc).__name__}: {exc}"
+                )
+            )
+            return
+        if think_s > 0 and n < turns:
+            time.sleep(think_s)
+
+
+def fmt_turn(turn):
+    return (
+        f"  s{turn['session']} t{turn['turn']} {turn['port']} "
+        f"{fmt(turn['slot'], spec='s')} "
+        f"pp={fmt(turn['prompt_read'])}/{fmt(turn['reused_tokens'])} "
+        f"ttft={fmt(turn['ttft'], 's')} tg={fmt(turn['generated_tokens'])} "
+        f"{fmt(turn['tps'], 't/s')} acc={fmt(turn['acc'], '%')} "
+        f"end={fmt(turn['finish_reason'], spec='s')}"
+    )
+
+
+def wait_for_done_turns(target, offset, expected, timeout=None):
+    if timeout is None:
+        timeout = DONE_WAIT_S
+    deadline = time.monotonic() + timeout
+    lines = []
+    while True:
+        lines = read_new_lines(target.log, offset)
+        if sum(1 for ln in lines if DONE_RE.search(ln)) >= expected:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(POLL_S)
+    time.sleep(0.25)
+    lines = read_new_lines(target.log, offset)
+    dones = [ln for ln in lines if DONE_RE.search(ln)]
+    return dones, [ln for ln in lines if " live | " in ln]
+
+
+def parse_done_ttft(line):
+    d = parse_done(line)
+    if d is None:
+        return None
+    m = TTFT_RE.search(line)
+    d["ttft"] = float(m.group(1)) if m else None
+    return d
+
+
+def run_turns_round(rnum, targets, sessions, prompts, args):
+    wait_until_idle(targets)
+    offsets = []
+    reasons = []
+    for t in targets:
+        try:
+            offsets.append(os.path.getsize(t.log))
+        except FileNotFoundError:
+            offsets.append(0)
+        except OSError as exc:
+            msg = f"round {rnum}: INVALID: cannot read log {t.log}: {exc}"
+            print(msg, flush=True)
+            reasons.append(msg)
+            offsets.append(0)
+
+    think_s = args.think_s if args.think_s is not None else 0.0
+    results = [None] * len(sessions)
+    barrier = threading.Barrier(len(sessions))
+    run_start = time.monotonic()
+    threads = [
+        threading.Thread(
+            target=turn_worker,
+            args=(
+                s,
+                barrier,
+                prompts[s["index"]],
+                args.max_tokens,
+                args.label,
+                args.turns,
+                think_s,
+                run_start,
+                results,
+            ),
+        )
+        for s in sessions
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    wall_s = time.monotonic() - run_start
+
+    rec = {
+        "round": rnum,
+        "valid": not reasons,
+        "invalid_reasons": list(reasons),
+        "wall_s": wall_s,
+        "generated_tokens": 0,
+        "aggregate_tps": None,
+        "offsets": list(offsets),
+        "done_lines": [],
+        "turns": [],
+    }
+
+    all_turns = []
+    for res_turns in results:
+        if res_turns:
+            all_turns.extend(res_turns)
+
+    for turn in sorted(all_turns, key=lambda x: (x["session"], x["turn"])):
+        if turn["error"]:
+            msg = (
+                f"round {rnum}: INVALID on {turn['port']}: session "
+                f"s{turn['session']} turn {turn['turn']} failed: {turn['error']}"
+            )
+            print(msg, flush=True)
+            rec["valid"] = False
+            rec["invalid_reasons"].append(msg)
+
+    target_turns = {ti: [] for ti in range(len(targets))}
+    for turn in all_turns:
+        target_turns[turn["target"]].append(turn)
+
+    for ti, t in enumerate(targets):
+        dones_raw, _ = wait_for_done_turns(t, offsets[ti], t.count * args.turns)
+        dones = [parse_done_ttft(ln) for ln in dones_raw]
+        dones = [d for d in dones if d]
+        rec["done_lines"].extend(d["raw"] for d in dones)
+        turns = [turn for turn in target_turns[ti] if not turn["error"]]
+        ordered = sorted(turns, key=lambda x: (x["end_s"], x["session"], x["turn"]))
+        used = [False] * len(dones)
+        for turn in ordered:
+            match = None
+            for j, done in enumerate(dones):
+                if used[j]:
+                    continue
+                if (
+                    done["prompt_tokens"] == turn["prompt_tokens"]
+                    and done["generated_tokens"] == turn["completion_tokens"]
+                ):
+                    match = j
+                    break
+            if match is None:
+                msg = (
+                    f"round {rnum}: INVALID on {t.port}: session "
+                    f"s{turn['session']} turn {turn['turn']} has no matching "
+                    "done line"
+                )
+                print(msg, flush=True)
+                rec["valid"] = False
+                rec["invalid_reasons"].append(msg)
+                continue
+            used[match] = True
+            done = dones[match]
+            turn["slot"] = done["slot"]
+            turn["prompt_read"] = done["prompt_tokens"]
+            turn["reused_tokens"] = done["reused_tokens"]
+            turn["generated_tokens"] = done["generated_tokens"]
+            turn["tps"] = done["tps"]
+            turn["ttft"] = done["ttft"]
+            turn["acc"] = done["acc"]
+            turn["hit"] = done["hit"]
+            turn["raw"] = done["raw"]
+        if len(dones) != len(turns):
+            msg = (
+                f"round {rnum}: INTERFERENCE on {t.port}: expected "
+                f"{len(turns)} done lines, saw {len(dones)}"
+            )
+            print(msg, flush=True)
+            rec["valid"] = False
+            rec["invalid_reasons"].append(msg)
+        else:
+            unmatched = [done for j, done in enumerate(dones) if not used[j]]
+            if unmatched:
+                msg = (
+                    f"round {rnum}: INTERFERENCE on {t.port}: {len(unmatched)} "
+                    "done line(s) matched no turn"
+                )
+                print(msg, flush=True)
+                rec["valid"] = False
+                rec["invalid_reasons"].append(msg)
+
+    rec["turns"] = sorted(all_turns, key=lambda x: (x["session"], x["turn"]))
+    generated = sum(
+        turn["generated_tokens"]
+        for turn in rec["turns"]
+        if turn["generated_tokens"] is not None
+    )
+    rec["generated_tokens"] = generated
+    rec["aggregate_tps"] = generated / wall_s if wall_s > 0 else None
+
+    for turn in rec["turns"]:
+        print(fmt_turn(turn), flush=True)
+
+    print(
+        f"round {rnum}: {'valid' if rec['valid'] else 'INVALID'} | "
+        f"{len(rec['turns'])} turns, {generated} generated tokens in "
+        f"{fmt(wall_s)} s wall = {fmt(rec['aggregate_tps'], 't/s')} aggregate",
+        flush=True,
+    )
+    return rec
+
+
+def run_turns_mode(targets, sessions, prompts, args):
+    think_s = args.think_s if args.think_s is not None else 0.0
+    round_recs = [
+        run_turns_round(r, targets, sessions, prompts, args)
+        for r in range(1, args.rounds + 1)
+    ]
+
+    valid = [rc for rc in round_recs if rc["valid"]]
+    invalid = [rc for rc in round_recs if not rc["valid"]]
+    print("=== FINAL SUMMARY ===")
+    print(f"valid rounds: {len(valid)}  invalid rounds: {len(invalid)}")
+
+    aggs = [rc["aggregate_tps"] for rc in valid if rc["aggregate_tps"] is not None]
+    agg_med = median(aggs)
+    agg_min = min(aggs) if aggs else None
+    agg_max = max(aggs) if aggs else None
+    print(
+        f"aggregate t/s: median {fmt(agg_med)}, min-max "
+        f"{fmt(agg_min)}-{fmt(agg_max)} ({len(aggs)} rounds)"
+    )
+
+    summary_targets = {}
+    for ti, t in enumerate(targets):
+        turns = []
+        for rc in valid:
+            for turn in rc["turns"]:
+                if turn["target"] == ti and turn["generated_tokens"] is not None:
+                    turns.append(turn)
+        tps = [turn["tps"] for turn in turns if turn["tps"] is not None]
+        ttfts = [turn["ttft"] for turn in turns if turn["ttft"] is not None]
+        reused = [
+            turn["reused_tokens"] for turn in turns if turn["reused_tokens"] is not None
+        ]
+        med_tps = median(tps)
+        entry = {
+            "port": t.port,
+            "model": t.model,
+            "sessions": t.count,
+            "turns": len(turns),
+            "gen_tps_median": med_tps,
+            "gen_tps_min": min(tps) if tps else None,
+            "gen_tps_max": max(tps) if tps else None,
+            "ttft_median": median(ttfts),
+            "ttft_max": max(ttfts) if ttfts else None,
+            "reused_tokens_median": median(reused),
+            "per_turn": {},
+        }
+        print(f"port {t.port} ({t.model}, {t.count} session(s)):")
+        print(f"  turns: {len(turns)}")
+        print(
+            f"  gen t/s: median {fmt(med_tps)}, min-max "
+            f"{fmt(entry['gen_tps_min'])}-{fmt(entry['gen_tps_max'])}"
+        )
+        print(
+            f"  ttft: median {fmt(entry['ttft_median'], 's')}, max "
+            f"{fmt(entry['ttft_max'], 's')}"
+        )
+        print(f"  reused tokens per turn median: {fmt(entry['reused_tokens_median'])}")
+        for n in sorted({turn["turn"] for turn in turns}):
+            nts = [turn for turn in turns if turn["turn"] == n]
+            nttft = [turn["ttft"] for turn in nts if turn["ttft"] is not None]
+            nreused = [
+                turn["reused_tokens"]
+                for turn in nts
+                if turn["reused_tokens"] is not None
+            ]
+            nttft_med = median(nttft)
+            nreused_med = median(nreused)
+            entry["per_turn"][str(n)] = {
+                "ttft_median": nttft_med,
+                "reused_tokens_median": nreused_med,
+            }
+            print(
+                f"  t{n}: ttft median {fmt(nttft_med, 's')}, reused median "
+                f"{fmt(nreused_med)}"
+            )
+        summary_targets[str(t.port)] = entry
+
+    out = {
+        "label": args.label,
+        "mode": "turns",
+        "ctx_tokens": args.ctx_tokens,
+        "max_tokens": args.max_tokens,
+        "turns": args.turns,
+        "think_s": think_s,
+        "rounds": args.rounds,
+        "targets": [
+            {"port": t.port, "log": t.log, "model": t.model, "count": t.count}
+            for t in targets
+        ],
+        "round_records": round_recs,
+        "summary": {
+            "valid_rounds": len(valid),
+            "invalid_rounds": len(invalid),
+            "aggregate_tps_median": agg_med,
+            "aggregate_tps_min": agg_min,
+            "aggregate_tps_max": agg_max,
+            "aggregate_rounds": len(aggs),
+            "targets": summary_targets,
+        },
+    }
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=2)
+        print(f"wrote {args.json_out}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Measure concurrent generation speed of local LLM servers "
@@ -507,7 +931,26 @@ def main(argv=None):
     ap.add_argument("--rounds", type=int, required=True)
     ap.add_argument("--label", required=True)
     ap.add_argument("--json", dest="json_out", metavar="OUT")
+    ap.add_argument(
+        "--turns",
+        type=int,
+        default=None,
+        help="agent-turn mode: turns per session (mode is off when omitted)",
+    )
+    ap.add_argument(
+        "--think-s",
+        type=float,
+        default=None,
+        help="agent-turn mode: sleep between one session's turns",
+    )
     args = ap.parse_args(argv)
+
+    if args.think_s is not None and args.turns is None:
+        ap.error("--think-s requires --turns")
+    if args.turns is not None and args.turns < 1:
+        ap.error("--turns must be >= 1")
+    if args.think_s is not None and args.think_s < 0:
+        ap.error("--think-s must be >= 0")
 
     try:
         targets = [Target(spec) for spec in args.target]
@@ -532,6 +975,9 @@ def main(argv=None):
         ),
         flush=True,
     )
+
+    if args.turns is not None:
+        return run_turns_mode(targets, sessions, prompts, args)
 
     round_recs = [
         run_round(r, targets, sessions, prompts, args)
