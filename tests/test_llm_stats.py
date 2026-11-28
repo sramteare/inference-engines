@@ -1656,6 +1656,55 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         self.assertEqual(mod.TOT["gen_tok"], 1000)
         self.assertAlmostEqual(mod.TOT["gen_s"], 50.0, delta=0.01)   # 100 disjoint windows of 0.5 s
 
+    def test_a_row_missing_for_three_frames_still_holds_the_fold_bound(self):
+        # slot 0 decodes 1006..1300 at 40 tok/s while slot 1 runs 2 s on / 2 s off: slot 0's started must
+        # hold the fold bound through the frames whose /slots answered empty (a failed read looks the same)
+        # or slot 0's record at 1300 overlaps slot 1's already folded seconds (gen_s 340 and avg 51.1)
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = 1000
+        for t in range(1001, 1301):
+            m = t - 1006
+            slots = []
+            if not 1100 <= t <= 1102 and 0 <= m <= 293:   # slot 0 decodes the whole way, 40 tok/s
+                slots = [self.dcf(0, 1006.0, 40 * m, 0.0)]
+                if m % 4 < 2 and m - m % 4 <= 276:   # slot 1: 2 s on, 2 s off, 70 runs to 1284
+                    slots.append(self.dcf(1, 1006.0 + m - m % 4, 40 * (m % 4), 0.0))
+            recs = []
+            if 2 <= m <= 278 and m % 4 == 2:   # a finished slot-1 run: its exact record
+                recs.append(self.rec(1, 1006.0 + m - 2, 0.0, 2.0, 80))
+            if m == 294:   # slot 0's own record lands at 1300
+                recs.append(self.rec(0, 1006.0, 0.0, 294.0, 11760))
+            out = self.frame(mod, slots, self.GEN, records=recs)
+            if t == 1101:   # /slots empty: the open row holds its started and nothing folded away yet
+                self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+                self.assertEqual(mod.TOT.get("gen_s_done", 0.0), 0.0)
+        self.assertEqual(mod.TOT.get("gen_tok"), 17360)
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 294.0, delta=0.1)
+        self.assertAlmostEqual(mod.TOT.get("gen_show", 0.0) / mod.TOT.get("gen_s", 1.0), 59.05, delta=0.05)
+        self.assertAlmostEqual(avg_tok_s(rate_line(out, "Generate")), 59.0, delta=0.05)
+
+    def test_an_open_key_unseen_for_600_s_stops_holding_the_fold_bound(self):
+        # a row that vanishes without a record holds the fold bound (frames that miss it must not let later
+        # windows fold past its start) but not forever: after 600 s without a sighting the key leaves open,
+        # the bound is free to rise again and the recorded window folds out of the list unchanged
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = 1000
+        self.frame(mod, [self.dcf(0, 1006.0, 0, 0.0)], self.GEN, advance=6.0)   # slot 0 seen from 1006
+        for t in range(1007, 1011):   # ... and 1007..1010, then its row is gone and never brings a record
+            self.frame(mod, [self.dcf(0, 1006.0, 40 * (t - 1006), 0.0)], self.GEN)
+        self.frame(mod, [], self.GEN, advance=3.0,   # t = 1013: another slot's finished window [1011, 1013]
+                 records=[self.rec(1, 1011.0, 0.0, 2.0, 80)])
+        self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.assertEqual(mod.TOT.get("gen_s_done", 0.0), 0.0)   # the open key holds the bound at 1006
+        for _ in range(5):   # 503 s without a sighting at 1513: still open, still holding the bound
+            self.frame(mod, [], self.GEN, advance=100.0)
+            self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.frame(mod, [], self.GEN, advance=100.0)   # t = 1613: unseen for 603 s: the key leaves open
+        self.assertNotIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.frame(mod, [], self.GEN, advance=100.0)   # a frame later the bound rises and the window folds
+        self.assertAlmostEqual(mod.TOT.get("gen_s_done", 0.0), 2.0, delta=1e-9)
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 2.0, delta=1e-9)   # the union itself never moved
+
     def test_first_frame_dashes_both_avgs_and_shows_the_live_footer(self):
         mod = self.load()
         w = self.clock.wall
@@ -1734,6 +1783,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
     IDLE = {"id": 0, "is_processing": False, "prompt_tokens": 0, "reused": None, "ttft_s": None,
             "draft_len": None, "drafts_offered": 900, "drafts_accepted": 646, "accept_pos": [0.72, 0.5]}
     IDLE_DETAIL = "           cache      - ttft      - step     - acc  71.8% pos  72  50   -"
+    BAD_TTFT_DETAIL = "           cache  99.9% ttft      - step     - acc  71.8% pos  72  71  72"
     EXPERTS = "Experts    VRAM  90.0%  peer card  10.0%  CPU/RAM   0.0%"
     EXPERTS_DASH = "Experts    VRAM      -  peer card      -  CPU/RAM      -"
 
@@ -1814,6 +1864,23 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
             line = mod.slot_detail(row, 15)   # "Slot 0 (GPU 0) " is the widest prefix
             self.assertLessEqual(len(line), 80, line)
             self.assertEqual(len(line), len(mod.slot_detail(widest, 15)), f"{row}:\n{line}")
+
+    def test_detail_line_dashes_a_ttft_or_draft_len_that_is_not_a_number(self):
+        mod = self.load_mod("llm_stats_detail_nonnumeric")
+        plain = mod.slot_detail(self.QWEN, 15)
+        self.assertIn("ttft  0.51s step  2.38", plain)
+        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20):   # present but not a number
+            line = mod.slot_detail({**self.QWEN, "ttft_s": bad}, 15)
+            self.assertEqual(len(line), len(plain), f"ttft={bad!r}:\n{line}")   # the width holds
+            self.assertIn("ttft      - step  2.38", line, f"ttft={bad!r}:\n{line}")
+            line = mod.slot_detail({**self.QWEN, "draft_len": bad}, 15)
+            self.assertEqual(len(line), len(plain), f"draft_len={bad!r}:\n{line}")
+            self.assertIn("ttft  0.51s step     -", line, f"draft_len={bad!r}:\n{line}")
+
+    def test_a_slot_with_a_non_numeric_ttft_or_draft_len_still_renders(self):
+        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20):   # run_dash asserts the exit status itself
+            out = self.run_dash({}, [{**self.QWEN, "ttft_s": bad, "draft_len": bad}])
+            self.assertEqual(self.detail_after(out, 0), self.BAD_TTFT_DETAIL)
 
     def test_idle_row_dashes_the_reset_fields_and_keeps_the_last_requests_acc_and_pos(self):
         out = self.run_dash({}, [self.IDLE])   # shaped the way Basalt's reset idle row is

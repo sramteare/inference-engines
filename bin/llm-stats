@@ -59,7 +59,7 @@ def new_target(port, engine, auto):
             "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
                     "gen_show": 0.0, "pre_show": 0.0, "t0": None, "done": set(), "base": {},
                     "gen_iv": [], "pre_iv": [], "gen_s_done": 0.0, "pre_s_done": 0.0,
-                    "prev_cut": None, "prev_wall": None, "prev_row_keys": set()}}
+                    "prev_cut": None, "prev_wall": None, "prev_row_keys": set(), "open": {}}}
 
 
 def _load(st):
@@ -368,8 +368,9 @@ TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # finished toke
        "done": set(), "base": {},   # counted request keys, running requests' tokens from before the view
        "gen_iv": [], "pre_iv": [],   # merged busy windows not yet folded into the seconds below
        "gen_s_done": 0.0, "pre_s_done": 0.0,   # busy seconds of the windows folded out of those lists
-       "prev_cut": None, "prev_wall": None, "prev_row_keys": set()}   # the previous frame's fold bound,
-       # wall and row keys: no later window starts before them, and a base survives one missing frame
+       "prev_cut": None, "prev_wall": None, "prev_row_keys": set(), "open": {}}   # the previous frame's
+       # fold bound, wall and row keys: no later window starts before them, and a base survives one missing
+       # frame; open: processing rows seen and not yet finished, (id, started) -> last-seen wall time
 
 
 def rate(m, tok_key, sec_key):
@@ -642,11 +643,15 @@ def slot_detail(s, indent):
         t = max(0.0, t)
         t = (f"{t:.2f}s" if t < 10 else f"{t:.1f}s" if t < 100
              else f"{t:.0f}s" if t < 99999.5 else ">1e5s")
+    else:
+        t = None   # a present but not numeric value shows the dash: raw, cell() would raise or run wide
     d = s.get("draft_len")
     if is_num(d):   # tokens per decode step: capped so the field never passes its 5 characters
         d = max(0.0, d)
         d = (f"{d:.2f}" if d < 10 else f"{d:.1f}" if d < 100
              else "999+" if d >= 999.5 else f"{d:.0f}")
+    else:
+        d = None   # the same: only a number reaches cell(), anything else shows the dash
     off, acc = s.get("drafts_offered"), s.get("drafts_accepted")
     a = None
     if is_num(off) and off > 0 and is_num(acc):
@@ -699,6 +704,7 @@ def total_sample(slots, records):
         if key in TOT["done"]:
             continue
         TOT["done"].add(key)
+        TOT.get("open", {}).pop(key, None)   # finished: its started no longer holds the fold bound
         starts.append(max(first, t0))
         if is_num(ms):
             starts.append(max(first - ms / 1000, t0))
@@ -724,6 +730,8 @@ def total_sample(slots, records):
         row_keys.add((sid, started))
         starts.append(started)   # any state: the safe fold bound for a later window of this row's request
         key = (sid, started)
+        if key not in TOT.get("done", set()):   # open until its record lands: rows missing for a frame
+            TOT.get("open", {})[key] = wall   # or three keep holding their started in the fold bound
         ttft = r.get("ttft_s")
         if r.get("state") != "decoding" or not is_num(ttft) or key in TOT["done"]:
             continue
@@ -752,12 +760,13 @@ def total_sample(slots, records):
         TOT["done"].intersection_update(rec_keys)   # pruning to empty would recount every record next frame
     TOT["base"] = {k: v for k, v in TOT["base"].items() if k in row_keys or k in TOT["prev_row_keys"]}
     # windows ending before the bound can never overlap a later one: a later frame's windows start no
-    # earlier than a start counted this frame, a processing row's started (this frame or last, any state:
-    # a row that finishes between two frames' reads surfaces as a record only on the next one) or the last
+    # earlier than a start counted this frame, the started of a still-open row (open holds every processing
+    # row seen and not yet finished, until its record lands or 600 s pass unseen) or the last
     # frame's wall (a request that started and finished between the reads was in neither list). The bound
     # is this frame's own minimum, so it cannot drag itself down forever: a window folds once this frame's
     # bound and the previous frame's bound both lie beyond its end; while no bound exists yet, nothing folds
-    starts.extend(k[1] for k in TOT["prev_row_keys"])
+    TOT["open"] = {k: seen for k, seen in TOT.get("open", {}).items() if wall - seen < 600}
+    starts.extend(k[1] for k in TOT.get("open", {}))   # every open row holds its started, frame or no frame
     if TOT["prev_wall"] is not None:
         starts.append(TOT["prev_wall"])
     frame_cut = min(starts) if starts else None
