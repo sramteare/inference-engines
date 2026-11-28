@@ -769,7 +769,8 @@ def total_sample(slots, records):
     # The bound is this frame's own minimum, so it cannot drag itself down forever: a window folds once this
     # frame's bound and the previous frame's bound both lie beyond its end; while no bound exists yet, nothing
     # folds
-    TOT["open"] = {k: seen for k, seen in TOT.get("open", {}).items() if wall - seen < 600}
+    if slots_ok:   # a failed read says nothing about which rows are gone: rows may only expire on a working read
+        TOT["open"] = {k: seen for k, seen in TOT.get("open", {}).items() if wall - seen < 600}
     starts.extend(k[1] for k in TOT.get("open", {}))   # every open row holds its started, frame or no frame
     if TOT["prev_wall"] is not None:   # a failed read lifts nothing: its wall says nothing about starts
         starts.append(TOT.get("slots_wall") if TOT.get("slots_wall") is not None else t0)

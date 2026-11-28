@@ -1701,9 +1701,9 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
         for _ in range(5):   # 503 s without a sighting at 1513: still open, still holding the bound
             self.frame(mod, idle, self.GEN, advance=100.0)
             self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
-        self.frame(mod, [], self.GEN, advance=100.0)   # t = 1613: unseen for 603 s: the key leaves open
+        self.frame(mod, idle, self.GEN, advance=100.0)   # t = 1613: unseen for 603 s: the key leaves open
         self.assertNotIn((0, 1006.0), mod.TOT.get("open", {}))
-        self.frame(mod, [], self.GEN, advance=100.0)   # a frame later the bound rises and the window folds
+        self.frame(mod, idle, self.GEN, advance=100.0)   # a frame later the bound rises and the window folds
         self.assertAlmostEqual(mod.TOT.get("gen_s_done", 0.0), 2.0, delta=1e-9)
         self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 2.0, delta=1e-9)   # the union itself never moved
 
@@ -1778,6 +1778,30 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
                 self.frame(mod, slots, self.GEN, records=recs)
             self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 25.0, places=6)   # the union [1095, 1120]
             self.assertAlmostEqual(mod.TOT.get("gen_show", 0.0), 2630.0, places=6)
+
+    def test_slots_outage_of_ten_minutes_keeps_open_rows(self):
+        # /slots returns nothing from 1100 on: the request decoding when the outage began must keep holding
+        # its started in the fold bound for as long as the read fails, or the bound rises past its window,
+        # the closed slot 1 windows folded into the scalar are counted again when its record lands at 1907
+        # and the total ends up above the true union of the decode windows
+        mod = self.load()
+        self.clock.wall = self.clock.t = 999.0   # 1 s frames from 1000 on the test's own clock
+        idle0 = {"id": 0, "n_ctx": 524288, "is_processing": False}
+        idle1 = {"id": 1, "n_ctx": 524288, "is_processing": False}
+        r0 = self.rec(0, 1006.0, 0.0, 900.0, 90000)   # decode [1006, 1906], listed from frame 1907 on
+        r1s = [self.rec(1, 1010.0 + 4 * k, 0.0, 2.0, 200) for k in range(227)]   # starts to 1914, ends 1916
+        for t in range(1000, 1921):
+            if t < 1100:   # the last good reads list both slots; from 1100 every read returns no rows
+                row0 = self.dcf(0, 1006.0, 100.0 * (t - 1006.0), 0.0) if 1006 <= t else idle0
+                live = [r["time"] for r in r1s if r["time"] <= t < r["time"] + 2.0]
+                row1 = self.dcf(1, live[0], 100.0 * (t - live[0]), 0.0) if live else idle1
+                slots = [row0, row1]
+            else:
+                slots = []
+            fin = sorted(([r0] if t >= 1907 else []) + [r for r in r1s if t >= r["time"] + 3.0],
+                         key=lambda r: r["time"] + r["duration_s"], reverse=True)
+            self.frame(mod, slots, self.GEN, records=fin[:12])   # only the newest 12 finished records show
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 906.0, places=6)   # [1006, 1908] + 2 + 2
 
 
 class DetailBasaltServer(HTTPServer):
