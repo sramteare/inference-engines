@@ -17,18 +17,19 @@ is_our_cmd() {  # $1 pid -> 0 if its cmdline is one of our server binaries
 is_server_listener() {  # $1 pid -> 0 if its argv is one of our server processes
   # a substring match took any process under a basalt-named directory (e.g. a
   # pytest run in the Basalt tree), so compare the NUL-separated argv instead.
-  local arg base prev="" first=1
+  local arg base prev="" first=1 found=0 mock=0
   while IFS= read -r -d '' arg; do
     base="${arg##*/}"
+    [[ "$arg" == "--mock-engine" ]] && mock=1
     if [[ "$first" == 1 && ( "$base" == "llama-server" || "$base" == "basalt" ) ]]; then
-      return 0
+      found=1
     fi
-    if [[ "$prev" == "-m" && "$arg" == "serve.server" ]]; then return 0; fi
-    if [[ "$base" == "maya.py" ]]; then return 0; fi
+    if [[ "$prev" == "-m" && "$arg" == "serve.server" ]]; then found=1; fi
+    if [[ "$base" == "maya.py" ]]; then found=1; fi
     prev="$arg"
     first=0
-  done < "/proc/$1/cmdline" || return 1
-  return 1
+  done 2>/dev/null < "/proc/$1/cmdline" || return 1
+  if [[ "$found" == 1 && "$mock" == 0 ]]; then return 0; else return 1; fi
 }
 starttime_of() {  # $1 pid -> start time (field 22 of /proc/<pid>/stat)
   local stat rest
@@ -410,7 +411,6 @@ EOF
     while read -r port pid; do
       [[ "${pid:-}" =~ ^[0-9]+$ ]] || continue
       if [[ " $seen_pids " == *" $pid "* ]]; then continue; fi   # one entry per pid
-      cmd="$(ps -o cmd= -p "$pid" 2>/dev/null || true)"
       is_server_listener "$pid" || continue
       pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
       if [[ -n "$pgid" && " $group_pgids " == *" $pgid "* ]]; then continue; fi

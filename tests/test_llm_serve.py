@@ -1720,6 +1720,13 @@ class LlmServeStatsTest(unittest.TestCase):
                                  "-m", "serve.server", "--engine-bin", "/x/bin/basalt")
         self.assertEqual(self.run_ports(), [f"9312 {pid}"])
 
+    def test_ports_ignores_basalt_mock_engine_servers(self):
+        # Basalt's own test suite starts `python -m serve.server --mock-engine
+        # --port <random>` for a few seconds; it is not one of our servers.
+        self.fake_listener(9315, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "serve.server", "--mock-engine", "--port", "9315")
+        self.assertEqual(self.run_ports(), [])
+
     def test_ports_prints_llama_server_named_by_argv0(self):
         pid = self.fake_listener(9313, "llama-server")
         self.assertEqual(self.run_ports(), [f"9313 {pid}"])
