@@ -1195,6 +1195,52 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
             self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "), (done, out))
             self.assertTrue(live_line(out).endswith("prompt 23499 tok" if done is None else "prompt 0/23499 tok"), out)
 
+    def test_prefill_now_survives_a_second_decoding_slot(self):
+        # card pool: a slot reads its prompt while another decodes, and Basalt then names the live state
+        # "generating": len(busy) == 2 and `row` is {}, yet the newest request's own progress and the
+        # live rate that belongs to it must still show, and the decoding slot keeps its Generate "now"
+        live = {"state": "generating", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": 180.0, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.GEN_ROW, "id": 0},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None}]
+        out = self.run_live(live, rows)
+        pre = rate_line(out, "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), pre)
+        self.assertIn("7800.0 tok/s", pre)
+        self.assertIn("20000/50000 read incl. cached", pre)
+        self.assertTrue(rate_line(out, "Generate").startswith("Generate   now"), out)
+
+    def test_prefill_now_while_no_slot_decodes(self):
+        # the honest "reading" live state: nothing decodes, so every busy row reads its prompt
+        live = {"state": "reading", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": None, "prefill_tok_s_mean": 7800.0, "slots": {"active": 1}, "queued": 0}
+        rows = [{**self.READ_ROW, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None},
+                {"id": 1, "n_ctx": 524288, "is_processing": False, "ctx_used": 0}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), pre)
+        self.assertIn("7800.0 tok/s", pre)
+        self.assertIn("20000/50000 read incl. cached", pre)
+
+    def test_prefill_now_needs_the_live_block_of_the_reading_request(self):
+        # the live block (and its rate) is the newest request's: prompt_tokens 9999 is not the reading
+        # slot's 50000, so that rate belongs to no running slot and the Prefill line stays on "last"
+        live = {"state": "generating", "phase": "reading the prompt", "prompt_tokens": 9999, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": 180.0, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.GEN_ROW, "id": 0},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")
+        self.assertTrue(pre.startswith("Prefill    last "), pre)
+        self.assertNotIn("now", pre)
+
+    def test_two_reading_slots_show_no_live_prefill_rate(self):
+        live = {"state": "reading", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": None, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.READ_ROW, "prompt_tokens": 50000, "prefill_done": 20000},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 5000}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")   # two reads: the rate has no single owner
+        self.assertTrue(pre.startswith("Prefill    last "), pre)
+        self.assertNotIn("now", pre)
+
     def test_several_busy_slots_show_only_totals(self):
         live = {**self.GEN, "tok_s": 210.0, "generated": 0, "phase": "reading the prompt", "elapsed_s": 0.5}
         rows = [{**self.GEN_ROW, "generated": 5000}, {**self.READ_ROW, "id": 1, "generated": 0},
@@ -1207,15 +1253,22 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertIn("210.0 tok/s", line)
         self.assertEqual(rate_line(out, "Generate"),
                          "Generate   now     210.0 tok/s   avg/req        - tok/s   (0 tok, +5000 in flight)")
-        self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "))
+        # the live block belongs to the reading slot (its prompt 23499), so its rate owns the Prefill line
+        pre = rate_line(out, "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), (pre, out))
+        self.assertIn("1797.9 tok/s", pre)
+        self.assertIn("8192/23499 read incl. cached", pre)
 
     def test_one_busy_of_several_slots_uses_its_row(self):
         out = self.run_live(self.GEN, [{"id": 0, "is_processing": False}, {**self.GEN_ROW, "id": 1}])
         self.assertTrue(live_line(out).endswith("generated 10403/64000 tok"))
 
     def test_bad_values_fall_back(self):
-        for live in [{**self.GEN, "tok_s": "fast", "generated": True, "elapsed_s": None},
-                     {**self.GEN, "tok_s": -1.0}, {**self.READ, "prefill_tok_s_mean": 0}, "broken", []]:
+        # the live block names prompt 9999, not the reading row's 23499: its rate stays unowned, as the
+        # bad tok_s and prefill rate must too, so both lines fall back to "last"
+        for live in [{**self.GEN, "prompt_tokens": 9999, "tok_s": "fast", "generated": True, "elapsed_s": None},
+                     {**self.GEN, "prompt_tokens": 9999, "tok_s": -1.0},
+                     {**self.READ, "prefill_tok_s_mean": 0}, "broken", []]:
             out = self.run_live(live, [self.READ_ROW])
             self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "), (live, out))
             self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "), (live, out))
@@ -1807,15 +1860,17 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
 class DetailBasaltServer(HTTPServer):
     engine = {}          # the /metrics "engine" block the test sets
     slots = []           # the /slots list the test sets
+    requests = []        # the /metrics finished-request records the test sets
 
 
 class DetailBasaltHandler(StubHandler):
-    # a Basalt stub whose /metrics engine block and /slots list are set per test
+    # a Basalt stub whose /metrics engine block, finished records and /slots list are set per test
     def do_GET(self):
         self.respond({
             "/health": {"service": "basalt", "status": "ok"},
             "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
             "/metrics": {"engine": self.server.engine, "live": {},
+                         "requests": self.server.requests,
                          "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
                                     "prompt_ms": 0.0, "decode_ms": 0.0}},
             "/slots": self.server.slots,
@@ -1823,25 +1878,25 @@ class DetailBasaltHandler(StubHandler):
 
 
 class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
-    """The detail line under every Basalt slot line (cache share, ttft, draft tokens per step and
-    acceptance, acceptance by position) and the Experts line of a routed-experts model. Static layout:
-    both are always there for Basalt and never for Maya or llama.cpp."""
-    QWEN = {"id": 0, "is_processing": True, "state": "decoding", "prompt_tokens": 70273, "reused": 70189,
-            "ttft_s": 0.51, "draft_len": 2.38, "drafts_offered": 3613, "drafts_accepted": 2593,
-            "accept_pos": [0.722, 0.712, 0.717, 0.714, 1.0, 1.0], "hit": None, "card": 0}
-    QWEN_DETAIL = "           cache  99.9% ttft  0.51s step  2.38 acc  71.8% pos  72  71  72"
-    DASH_DETAIL = "           cache      - ttft      - step     - acc      - pos   -   -   -"
-    IDLE = {"id": 0, "is_processing": False, "prompt_tokens": 0, "reused": None, "ttft_s": None,
-            "draft_len": None, "drafts_offered": 900, "drafts_accepted": 646, "accept_pos": [0.72, 0.5]}
-    IDLE_DETAIL = "           cache      - ttft      - step     - acc  71.8% pos  72  50   -"
-    BAD_TTFT_DETAIL = "           cache  99.9% ttft      - step     - acc  71.8% pos  72  71  72"
+    """The last-request line under every Basalt slot line (the newest finished record's prompt, its
+    cached share, time to first token, output, decode rate and draft acceptance) and the Experts line
+    of a routed-experts model. Static layout: both are always there for Basalt and never for Maya or
+    llama.cpp."""
+    BUSY = {"id": 0, "n_ctx": 131072, "is_processing": True, "state": "decoding", "ctx_used": 71072}
+    IDLE = {"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
+    QWEN = {"slot": 0, "prompt_tokens": 70273, "reused": 70189, "ttft_s": 0.51, "output_tokens": 1500,
+            "decode_tok_s": 228.7, "drafts_offered": 3613, "drafts_accepted": 2593}
+    QWEN_LAST = "        last  70.3k in  99.9% cached  ttft 0.51s  1500 out  228.7 tok/s  acc 72%"
+    DASH_LAST = "        last      - in      - cached  ttft     -     - out      - tok/s  acc   -"
+    BAD_TTFT_LAST = "        last  70.3k in  99.9% cached  ttft     -  1500 out  228.7 tok/s  acc 72%"
     EXPERTS = "Experts    VRAM  90.0%  peer card  10.0%  CPU/RAM   0.0%"
     EXPERTS_DASH = "Experts    VRAM      -  peer card      -  CPU/RAM      -"
 
-    def run_dash(self, engine, slots):
+    def run_dash(self, engine, slots, requests=None):
         server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
         server.engine = engine
         server.slots = slots
+        server.requests = requests or []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -1860,25 +1915,26 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
     def experts_lines(stdout):
         return [ln for ln in stdout.splitlines() if ln.startswith("Experts")]
 
-    def test_detail_line_under_a_busy_pool_row(self):
-        out = self.run_dash({}, [self.QWEN])
-        self.assertEqual(self.detail_after(out, 0), self.QWEN_DETAIL)
+    def test_last_line_under_a_busy_row(self):
+        out = self.run_dash({}, [self.BUSY], [self.QWEN])
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
 
-    def test_detail_line_of_a_bare_row_is_all_dashes(self):
+    def test_last_line_of_a_slot_without_a_record_is_all_dashes(self):
         out = self.run_dash({}, [{"id": 0}])
         d = self.detail_after(out, 0)
-        self.assertEqual(d, self.DASH_DETAIL)   # every field missing: a dash in each column
-        q = self.QWEN_DETAIL   # every column is fixed now: the pos labels sit at the same index
-        self.assertEqual(d.rindex("pos "), q.rindex("pos "))
+        self.assertEqual(d, self.DASH_LAST)   # no request seen yet: a dash in every column
+        self.assertEqual(d.rindex("acc "), self.QWEN_LAST.rindex("acc "))   # the columns are fixed
 
-    def test_detail_indents_follow_the_labelled_prefix(self):
+    def test_last_line_indents_and_lengths_ignore_the_gpu_labels(self):
         rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0, "card": c}
                 for i, c in enumerate([0, 0, 1, 1])]
-        out = self.run_dash({}, rows)
-        for sid in range(4):
-            d = self.detail_after(out, sid)
-            self.assertEqual(len(d) - len(d.lstrip(" ")), 15)   # "Slot 0 (GPU 0) " is 15 wide
-            self.assertTrue(d.startswith(" " * 15 + "cache "), d)
+        pool, plain = self.run_dash({}, rows), self.run_dash({}, [{k: v for k, v in r.items() if k != "card"}
+                                                                 for r in rows])
+        for stdout in (pool, plain):   # the last-request line sits at its own fixed indent
+            for sid in range(4):
+                d = self.detail_after(stdout, sid)
+                self.assertTrue(d.startswith(" " * 8 + "last  "), d)
+                self.assertEqual(len(d), len(self.DASH_LAST))
 
     def test_experts_line_weights_lookups(self):
         rows = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
@@ -1896,7 +1952,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         self.assertEqual(len(self.EXPERTS_DASH), len(self.EXPERTS))   # the dash columns line up
 
     def test_no_experts_line_without_expert_total(self):
-        out = self.run_dash(BASALT_ENGINE, [self.QWEN])   # this model has no routed experts
+        out = self.run_dash(BASALT_ENGINE, [self.BUSY])   # this model has no routed experts
         self.assertEqual(self.experts_lines(out), [])
 
     def load_mod(self, name):
@@ -1907,41 +1963,152 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
         return mod
 
-    def test_detail_line_is_fixed_width_within_80_columns(self):
+    def test_k_field_is_six_columns_for_every_count(self):
+        mod = self.load_mod("llm_stats_k_field")
+        for v in (0, 99949, 999949, 999999, 10 ** 9, -5, "x"):   # a tenth would run wide, the dash too
+            self.assertEqual(len(mod.k_field(v, 999999.0)), 6, v)
+        self.assertEqual(mod.k_field(999999, 999999.0), " 1000k")   # 1000.0k would not fit
+        self.assertEqual(mod.k_field("x", 999999.0), "     -")
+
+    def test_last_line_is_one_fixed_width_within_80_columns(self):
         mod = self.load_mod("llm_stats_detail_width")
-        widest = {"prompt_tokens": 1000, "reused": 1000, "ttft_s": 99999, "draft_len": 5000,
-                  "drafts_offered": 100, "drafts_accepted": 100, "accept_pos": [1.0, 1.0, 1.0]}
-        for row in (widest, {}, self.QWEN, self.IDLE):   # widest, bare, busy and idle: one length
-            line = mod.slot_detail(row, 15)   # "Slot 0 (GPU 0) " is the widest prefix
+        widest = {"prompt_tokens": 99949, "reused": 99949, "ttft_s": 99999, "output_tokens": 99999,
+                  "decode_tok_s": 9999.9, "drafts_offered": 100, "drafts_accepted": 100}
+        absurd = {k: 1e17 for k in widest}   # is_num() still calls these numbers: no column may run wide
+        for rec in (widest, absurd, {}, self.QWEN):   # widest, absurd, bare and a real request: one length
+            line = mod.slot_last(rec)
             self.assertLessEqual(len(line), 80, line)
-            self.assertEqual(len(line), len(mod.slot_detail(widest, 15)), f"{row}:\n{line}")
+            self.assertEqual(len(line), len(mod.slot_last(widest)), f"{rec}:\n{line}")
 
-    def test_detail_line_dashes_a_ttft_or_draft_len_that_is_not_a_number(self):
+    def test_last_line_dashes_a_field_that_is_not_a_number(self):
         mod = self.load_mod("llm_stats_detail_nonnumeric")
-        plain = mod.slot_detail(self.QWEN, 15)
-        self.assertIn("ttft  0.51s step  2.38", plain)
-        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20):   # present but not a number
-            line = mod.slot_detail({**self.QWEN, "ttft_s": bad}, 15)
-            self.assertEqual(len(line), len(plain), f"ttft={bad!r}:\n{line}")   # the width holds
-            self.assertIn("ttft      - step  2.38", line, f"ttft={bad!r}:\n{line}")
-            line = mod.slot_detail({**self.QWEN, "draft_len": bad}, 15)
-            self.assertEqual(len(line), len(plain), f"draft_len={bad!r}:\n{line}")
-            self.assertIn("ttft  0.51s step     -", line, f"draft_len={bad!r}:\n{line}")
+        plain = mod.slot_last(self.QWEN)
+        self.assertIn("ttft 0.51s", plain)
+        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20, float("nan")):   # present, not a number
+            for key in ("ttft_s", "output_tokens", "decode_tok_s", "prompt_tokens", "reused",
+                        "drafts_accepted"):
+                line = mod.slot_last({**self.QWEN, key: bad})
+                self.assertEqual(len(line), len(plain), f"{key}={bad!r}:\n{line}")   # the width holds
+                self.assertNotIn(str(bad)[:6], line, f"{key}={bad!r}:\n{line}")
+            self.assertIn("ttft     -", mod.slot_last({**self.QWEN, "ttft_s": [1]}))
 
-    def test_a_slot_with_a_non_numeric_ttft_or_draft_len_still_renders(self):
+    def test_a_record_with_a_non_numeric_ttft_still_renders(self):
         for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20):   # run_dash asserts the exit status itself
-            out = self.run_dash({}, [{**self.QWEN, "ttft_s": bad, "draft_len": bad}])
-            self.assertEqual(self.detail_after(out, 0), self.BAD_TTFT_DETAIL)
+            out = self.run_dash({}, [self.BUSY], [{**self.QWEN, "ttft_s": bad}])
+            self.assertEqual(self.detail_after(out, 0), self.BAD_TTFT_LAST)
 
-    def test_idle_row_dashes_the_reset_fields_and_keeps_the_last_requests_acc_and_pos(self):
-        out = self.run_dash({}, [self.IDLE])   # shaped the way Basalt's reset idle row is
-        self.assertEqual(self.detail_after(out, 0), self.IDLE_DETAIL)
+    def test_an_idle_slot_holds_the_line_of_its_last_request(self):
+        # Basalt resets the slot row when a request ends, but it still lists the finished record
+        out = self.run_dash({}, [self.IDLE], [self.QWEN])
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
 
-    def test_busy_and_idle_detail_lines_of_a_slot_have_the_same_length(self):
-        busy = self.detail_after(self.run_dash({}, [self.QWEN]), 0)
-        idle = self.detail_after(self.run_dash({}, [self.IDLE]), 0)
-        self.assertEqual(len(busy), len(idle), f"{busy!r}\n{idle!r}")
-        self.assertEqual(busy.rindex("pos "), idle.rindex("pos "))
+    def test_the_line_holds_the_record_after_it_drops_out_of_metrics(self):
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine, server.slots, server.requests = {}, [self.IDLE], [self.QWEN]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_detail_frames")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                       "--port", str(server.server_address[1])]))
+        self.assertIn(self.QWEN_LAST, mod.render().splitlines())
+        server.requests = []   # Basalt stops listing the finished request: the line holds
+        self.assertIn(self.QWEN_LAST, mod.render().splitlines())
+
+    def test_a_record_is_only_shown_under_its_own_slot(self):
+        out = self.run_dash({}, [self.IDLE, dict(self.IDLE, id=1)], [dict(self.QWEN, slot=1)])
+        self.assertEqual(self.detail_after(out, 0), self.DASH_LAST)
+        self.assertEqual(self.detail_after(out, 1), self.QWEN_LAST)
+
+    def test_busy_and_idle_last_lines_of_a_slot_are_identical(self):
+        busy = self.detail_after(self.run_dash({}, [self.BUSY], [self.QWEN]), 0)
+        idle = self.detail_after(self.run_dash({}, [self.IDLE], [self.QWEN]), 0)
+        self.assertEqual(busy, idle, f"{busy!r}\n{idle!r}")
+
+    def test_every_state_renders_two_lines_with_the_same_columns(self):
+        rows = [self.IDLE, self.IDLE,   # idle without and with a record
+                {"id": 2, "n_ctx": 131072, "is_processing": True, "state": "prefill", "ctx_used": 31000,
+                 "prefill_done": 31000, "prompt_tokens": 70273},
+                {"id": 3, "n_ctx": 131072, "is_processing": True, "state": "decoding", "ctx_used": 71072,
+                 "tok_s": 231.4, "generated": 812}]
+        lines = self.run_dash({}, rows, [dict(self.QWEN, slot=1)]).splitlines()
+        slot_ix = [i for i, ln in enumerate(lines) if ln.startswith("Slot ")]
+        self.assertEqual(len(slot_ix), 4)   # every slot is a line and its last-request line
+        firsts = [lines[i] for i in slot_ix]
+        details = [lines[i + 1] for i in slot_ix]
+        self.assertEqual(len({len(d) for d in details}), 1, details)   # the same length always
+        for ln in firsts:   # the ctx, bar and live columns never move
+            self.assertEqual(ln.index("/"), 28, ln)
+            self.assertEqual(ln.index("["), 34, ln)
+            self.assertEqual(ln.index("]"), 51, ln)
+        self.assertEqual([len(ln) for ln in firsts[:2]], [52, 52])   # idle: no live field, rstripped
+        self.assertEqual([ln[52:54] for ln in firsts[2:]], ["  ", "  "])   # the live field: column 55
+        self.assertEqual([ln[54:58] for ln in firsts[2:]], ["read", " 231"])
+
+    def test_no_slot_line_of_a_squeezing_slot_passes_80_columns(self):
+        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "state": "decoding",
+               "ctx_used": 131072, "tok_s": 9999.9, "generated": 99999}
+        for ln in self.run_dash({}, [row], [self.QWEN]).splitlines():
+            if ln.startswith("Slot ") or ln.startswith(" " * 8 + "last"):
+                self.assertLessEqual(len(ln), 80, ln)
+
+    def test_once_output_carries_no_escape_codes(self):
+        self.assertNotIn("\033", self.run_dash({}, [self.BUSY], [self.QWEN]))   # run_dash runs --once
+
+    def test_a_line_1_field_that_is_huge_or_not_a_number_holds_the_columns(self):
+        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 71072,
+               "state": "decoding", "tok_s": 231.4, "generated": 812,
+               "prefill_done": 31000, "prompt_tokens": 70273}
+        for state in ("decoding", "prefill"):
+            for key in ("tok_s", "generated", "ctx_used", "prefill_done", "prompt_tokens"):
+                for bad in (1e17, -5, "x", None):   # huge, negative, a string, missing (run_dash: exit 0)
+                    out = self.run_dash({}, [dict(row, state=state, **{key: bad})])
+                    for ln in out.splitlines():
+                        if not ln.startswith("Slot "):
+                            continue
+                        self.assertLessEqual(len(ln), 80, f"{state} {key}={bad!r}:\n{out}")
+                        self.assertEqual(ln.index("/"), 28, ln)   # the same columns as every other frame
+                        self.assertEqual(ln.index("["), 34, ln)
+                        self.assertEqual(ln.index("]"), 51, ln)
+
+    def test_a_slot_line_survives_an_unusable_n_ctx(self):
+        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 71072,
+               "state": "decoding", "tok_s": 231.4, "generated": 812}
+        for bad in ("x", -5, 1e17):   # the "/Nk" label: dashed or clamped, never a crash or a wide line
+            out = self.run_dash({}, [dict(row, n_ctx=bad)])   # run_dash asserts the exit status itself
+            lines = [ln for ln in out.splitlines() if ln.startswith("Slot ")]
+            self.assertTrue(lines, out)
+            for ln in lines:
+                self.assertLessEqual(len(ln), 80, f"n_ctx={bad!r}:\n{out}")
+        self.assertIn("/-", self.run_dash({}, [dict(row, n_ctx="x")]))   # a string or negative: a dash
+        self.assertIn("/-", self.run_dash({}, [dict(row, n_ctx=-5)]))
+        self.assertIn("/9999k", self.run_dash({}, [dict(row, n_ctx=1e17)]))   # huge: clamped
+
+    def test_a_record_lands_on_the_slot_that_ran_it_not_the_index_it_names(self):
+        # in pool mode Basalt names the lowest free index in a record's "slot" unless /slots was read
+        # while the request ran: the row's "started" and the record's "time" are what identify the row
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = {}
+        server.slots = [{"id": 3, "n_ctx": 131072, "is_processing": True, "state": "decoding",
+                         "ctx_used": 71072, "started": 1000.0}]
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_detail_owner")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                       "--port", str(server.server_address[1])]))
+        self.assertIn(self.DASH_LAST, mod.render().splitlines())   # running: nothing finished to show
+        server.slots = [self.IDLE, dict(self.IDLE, id=3)]   # the request ended: every row idle again
+        server.requests = [dict(self.QWEN, time=1000.0)]   # listed as slot 0, but slot 3 ran it
+        out = "\n".join(mod.render().splitlines())
+        self.assertEqual(self.detail_after(out, 3), self.QWEN_LAST)
+        self.assertEqual(self.detail_after(out, 0), self.DASH_LAST)
+
+    def test_a_record_of_an_unseen_start_stays_under_the_slot_it_names(self):
+        out = self.run_dash({}, [self.IDLE, dict(self.IDLE, id=3)], [self.QWEN])   # its start never seen
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
+        self.assertEqual(self.detail_after(out, 3), self.DASH_LAST)
 
     def test_experts_line_ignores_the_stale_hits_of_idle_rows(self):
         rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0,
@@ -2220,15 +2387,15 @@ class LlmStatsPoolTest(unittest.TestCase):
     def test_pool_header_and_slot_labels(self):
         out = self.pool_run(self.POOL, {}, self.rows([0, 0, 1, 1]))
         self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
-        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
-                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
     def test_pool_labels_follow_the_gpu_order(self):
         # --gpu 1,0: card 0 is physical GPU 1 and card 1 is GPU 0
         argv = ["basalt", "--serve", "--model", "m", "--gpu", "1,0", "--gpu-mode", "pool"]
         out = self.pool_run(argv, {}, self.rows([0, 0, 1, 1]))
-        self.assert_slot_prefixes(out, ["Slot 0 (GPU 1) ", "Slot 1 (GPU 1) ",
-                                        "Slot 2 (GPU 0) ", "Slot 3 (GPU 0) "])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 1  ", "Slot 1 GPU 1  ",
+                                        "Slot 2 GPU 0  ", "Slot 3 GPU 0  "])
 
     def test_pool_cards_from_engine_slot_cards(self):
         # /slots rows without a card field: the engine block's slot_cards names every slot's card
@@ -2236,8 +2403,8 @@ class LlmStatsPoolTest(unittest.TestCase):
                             [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
                              for i in range(4)])
         self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
-        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
-                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
     def test_one_card_server_stays_unlabelled(self):
         out = self.pool_run(["basalt", "--serve", "--model", "m", "--gpu", "0"], {}, self.rows([0, 0]))
@@ -2245,14 +2412,14 @@ class LlmStatsPoolTest(unittest.TestCase):
         self.assertTrue(head.endswith("kv int8"), head)   # header byte-identical: no gpu-mode, no GPUs
         self.assertNotIn("gpu-mode", out)
         self.assertNotIn("(GPU", out)
-        self.assert_slot_prefixes(out, ["Slot 0     ", "Slot 1     "])
+        self.assert_slot_prefixes(out, ["Slot 0        ", "Slot 1        "])
 
     def test_pool_without_cmdline_labels_with_card_numbers(self):
         # no cmdline file to read: the header stays plain, the slots are labelled with their card numbers
         out = self.pool_run(None, {}, self.rows([0, 0, 1, 1]))
         self.assertNotIn("gpu-mode", out.splitlines()[0])
-        self.assert_slot_prefixes(out, ["Slot 0 (GPU 0) ", "Slot 1 (GPU 0) ",
-                                        "Slot 2 (GPU 1) ", "Slot 3 (GPU 1) "])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
 
 REDISCOVER_STUB = r"""#!/bin/sh

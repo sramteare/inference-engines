@@ -362,6 +362,13 @@ def bar(frac, width=30):
     return "[" + "#" * n + "-" * (width - n) + f"] {frac*100:5.1f}%"
 
 
+def bar_bare(frac, width):
+    """bar() without its percentage label: Basalt's 2-line slot rows have no column left for one."""
+    frac = max(0.0, min(1.0, frac))
+    n = int(frac * width)
+    return "[" + "#" * n + "-" * (width - n) + "]"
+
+
 PREV = {}
 TOT = {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,   # finished tokens and busy seconds this view
        "gen_show": 0.0, "pre_show": 0.0,   # displayed tokens: finished plus the running requests' share
@@ -625,45 +632,66 @@ def _merge_windows(iv, windows):
     return merged
 
 
-def slot_detail(s, indent):
-    """One Basalt slot's per-request detail line, one fixed width on every frame (a 62-column body: 77
-    with the 15-wide "Slot 0 (GPU 0) " prefix, so never past 80 columns and never a shifting column):
-    the cached share of its prompt, time to first token, draft tokens per step (Basalt's draft_len:
-    output tokens per decode window), draft acceptance and acceptance by draft position (its first
-    three positions). Basalt resets prompt_tokens to 0 and reused, ttft_s and draft_len to None when a
-    slot goes idle, while drafts_offered, drafts_accepted, accept_pos and hit keep the LAST finished
-    request's values: an idle row therefore shows dashes for cache, ttft and step and still carries the
-    last request's acc and pos. Any field may be missing or null and renders as a dash in its column."""
+def k_field(v, cap):
+    """A token count in its 6-char 5.1f-k column: clamped into 0..cap tokens, dashed when not a number.
+    At 999.95k and above the tenth would push "1000.0k" into the column, so the whole k is printed."""
+    if not is_num(v):
+        return f"{'-':>6}"
+    k = min(max(0.0, v), cap) / 1000
+    return f"{k:5.1f}k" if k < 999.95 else f"{k:5.0f}k"
+
+
+def rec_owner(r, start_slot):
+    """The slot a finished record belongs to. Basalt's own "slot" field is only the lowest free index
+    unless /slots was read while the request ran, so a pool record can name another slot's row: its
+    start time, which the busy row carries as "started", names the row that really ran it."""
+    t = r.get("time")
+    if is_num(t) and t in start_slot:
+        return start_slot[t]
+    return r.get("slot")
+
+
+def slot_last(rec):
+    """One Basalt slot's last finished request on a fixed 80-column line: eight spaces and a "last"
+    label, then the request's prompt, the cached share of it, its time to first token, its output,
+    decode rate and draft acceptance, every value right-aligned in its own column so the line keeps
+    the same shape whatever the numbers are and never passes column 80. Any field may be missing,
+    null or not a number and shows a dash in its own column; a slot that has never finished a request
+    gets the all-dash line."""
     def cell(text, w):
         return f"{text:>{w}}" if text is not None else f"{'-':>{w}}"
-    pt, ru = s.get("prompt_tokens"), s.get("reused")
+    rec = rec if isinstance(rec, dict) else {}
+    pt, ru = rec.get("prompt_tokens"), rec.get("reused")
     p = None
+    if is_num(pt) and pt > 0:   # the tiers keep the value inside its 5-char column for anything is_num() accepts
+        k = pt / 1000
+        p = f"{k:.1f}k" if k < 99.95 else f"{k:.0f}k" if k < 999.5 else "999k"
+    c = None
     if is_num(pt) and pt > 0 and is_num(ru):   # reused can briefly pass prompt_tokens: cap at 100%
-        p = f"{max(0.0, min(100.0, ru / pt * 100)):.1f}%"
-    t = s.get("ttft_s")
-    if is_num(t):   # the tiers keep the value inside its 6-char column for anything is_num() accepts
+        c = f"{max(0.0, min(100.0, ru / pt * 100)):5.1f}%"
+    t = rec.get("ttft_s")
+    if is_num(t):   # the tiers from the old detail line: nothing is_num() accepts passes the 6-char column
         t = max(0.0, t)
         t = (f"{t:.2f}s" if t < 10 else f"{t:.1f}s" if t < 100
              else f"{t:.0f}s" if t < 99999.5 else ">1e5s")
     else:
         t = None   # a present but not numeric value shows the dash: raw, cell() would raise or run wide
-    d = s.get("draft_len")
-    if is_num(d):   # tokens per decode step: capped so the field never passes its 5 characters
-        d = max(0.0, d)
-        d = (f"{d:.2f}" if d < 10 else f"{d:.1f}" if d < 100
-             else "999+" if d >= 999.5 else f"{d:.0f}")
+    o = rec.get("output_tokens")
+    if is_num(o):   # the 5-char column holds any count a slot can hold; past it the value reads as k
+        o = f"{max(0, int(o))}" if o < 99999.5 else f"{min(999, int(o / 1000))}k"
     else:
-        d = None   # the same: only a number reaches cell(), anything else shows the dash
-    off, acc = s.get("drafts_offered"), s.get("drafts_accepted")
+        o = None   # a present but not numeric value shows the dash: raw, cell() would raise or run wide
+    d = rec.get("decode_tok_s")
+    if is_num(d):   # the same for the rate: past its 6-char width it reads as a bound, as ttft's does
+        d = f"{max(0.0, d):6.1f}" if d < 9999.95 else ">9999"
+    else:
+        d = None   # a present but not numeric value shows the dash: raw, cell() would raise or run wide
+    off, acc = rec.get("drafts_offered"), rec.get("drafts_accepted")
     a = None
     if is_num(off) and off > 0 and is_num(acc):
-        a = f"{max(0.0, min(100.0, acc / off * 100)):.1f}%"
-    pos = s.get("accept_pos")
-    pos = pos if isinstance(pos, list) else []
-    cells = [f"{max(0, min(100, round(x * 100))):>3}" if is_num(x) else "  -" for x in pos[:3]]
-    pos = " ".join(cells + ["  -"] * (3 - len(cells)))   # an 11-char field: three 3-wide whole percents
-    return (" " * indent + f"cache {cell(p, 6)} ttft {cell(t, 6)} step {cell(d, 5)}"
-            f" acc {cell(a, 6)} pos {pos}")
+        a = f"{max(0, min(100, round(acc / off * 100)))}%"
+    return (" " * 8 + "last  " + cell(p, 5) + " in " + cell(c, 6) + " cached  ttft" + cell(t, 6)
+            + " " + cell(o, 5) + " out " + cell(d, 6) + " tok/s  acc" + cell(a, 4))
 
 
 def _fold(iv, done_s, cut):
@@ -931,16 +959,23 @@ def render():
     elif ENGINE == "basalt":   # Basalt's totals, like Maya's counters, only move when a request ends
         pv, ts = lv.get("prefill_tok_s_mean"), lv.get("tok_s")
         gen = gen_all if multi else row["generated"] if is_num(row.get("generated")) else lv.get("generated")
-        pr, pt, ru = row.get("prefill_done"), row.get("prompt_tokens"), row.get("reused")
+        # with the card pool one slot often reads its prompt while another decodes, so `row` is {} although
+        # a prompt is being read: the prefill row is the single busy row in state "prefill", and the live
+        # block (with its rate) is the newest request's, so it counts only for that request's own row.
+        # while any slot decodes Basalt names the live state "generating" even during that read, so the
+        # prefill rate shows in either state and the Generate "now" below stays an independent condition
+        prows = [r for r in busy if r.get("state") == "prefill"]
+        prow = prows[0] if len(prows) == 1 and lv.get("prompt_tokens") == prows[0].get("prompt_tokens") else {}
+        pr, pt, ru = prow.get("prefill_done"), prow.get("prompt_tokens"), prow.get("reused")
         # the batched engine keeps the previous request's prefill rate until this read reports progress,
         # so require the slot's own progress first; with several requests the rate has no single owner
-        if state == "reading" and is_num(pv) and pv > 0 and is_num(pr) and is_num(pt) and 0 < pr <= pt:
+        if state in ("reading", "generating") and is_num(pv) and pv > 0 and is_num(pr) and is_num(pt) and 0 < pr <= pt:
             pnow = pv
             if is_num(ru) and 0 <= ru < pt:   # prefill_done includes the cached prefix: count only fresh tokens
                 psuf = f", +{num(max(pr - ru, 0))}/{num(pt - ru)} in flight"
             elif not is_num(ru):   # Basalt reports the cached prefix only at the first token
                 psuf = f", {num(pr)}/{num(pt)} read incl. cached"
-        elif state == "generating" and is_num(ts) and ts >= 0:
+        if state == "generating" and is_num(ts) and ts >= 0:
             gnow = ts if ts else 0.0   # -0.0 would render "-0.0"
             if is_num(gen) and gen >= 0:
                 gsuf = f", +{num(gen)} in flight"
@@ -1042,6 +1077,16 @@ def render():
                 gpu_list = [int(x) for x in gpus.split(",")]
             except ValueError:
                 gpu_list = None
+    start_slot = {}
+    if ENGINE == "basalt":
+        last_rec = PREV.setdefault("last_rec", {})   # each Basalt slot's newest finished-request record
+        start_slot = PREV.setdefault("start_slot", {})   # a request's start time -> the row that ran it
+        for s in slots:   # learned while the row is still busy: the record only carries its start time
+            t = s.get("started") if s.get("is_processing") else None
+            if is_num(t):
+                start_slot[t] = s.get("id", 0)
+        while len(start_slot) > 64:   # the newest starts only: the map may not grow with the uptime
+            del start_slot[min(start_slot)]
     for s in slots:
         sid = s.get("id", 0)
         n_ctx = s.get("n_ctx", 0) or 1
@@ -1054,28 +1099,54 @@ def render():
                 used = min(used, n_ctx)
                 lines.append(f"Slot {sid}     {state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}")
             continue
-        if ENGINE == "basalt":
-            used = s.get("ctx_used", 0) or 0
-            ts = s.get("tok_s") or 0.0
-            live = f"  gen now {ts:6.1f} tok/s" if s.get("is_processing") and ts > 0 else ""
-        else:
-            nt = s.get("next_token")
-            nt = nt[0] if isinstance(nt, list) and nt else (nt or {})
-            dec = nt.get("n_decoded", 0) or 0
-            used = (s.get("n_prompt_tokens", 0) or 0) + dec
-            key = f"slot{sid}"
+        if ENGINE == "basalt":   # every Basalt slot is exactly 2 fixed-layout lines, busy or idle
+            word = ("idle" if state == "idle" else "prefill" if s.get("state") == "prefill"
+                    else "decode" if s.get("state") == "decoding" else "busy")
+            used = s.get("ctx_used", 0)
+            cap = n_ctx if is_num(n_ctx) else 0.0
+            frac = min(max(0.0, used), n_ctx) / n_ctx if is_num(used) and is_num(n_ctx) and n_ctx > 0 else 0.0
+            c = s.get("card") if gpu_label else None
+            g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
+            prefix = f"Slot {sid} GPU {g}  " if gpu_label else f"Slot {sid}".ljust(14)
             live = ""
-            if s.get("is_processing") and key in PREV:
-                pdec, pt = PREV[key]
-                if dec >= pdec and now > pt:
-                    live = f"  gen now {(dec - pdec) / (now - pt):6.1f} tok/s"
-            PREV[key] = (dec, now)
-        c = s.get("card") if gpu_label else None
-        g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
-        prefix = f"Slot {sid} (GPU {g}) " if gpu_label else f"Slot {sid}     "
+            if word == "decode":   # clamped into their columns: a huge or unusable value dashes, never runs
+                ts, gen = s.get("tok_s"), s.get("generated")
+                ts = f"{min(max(0.0, ts), 9999.9):6.1f}" if is_num(ts) else f"{'-':>6}"
+                gen = f"{min(max(0, int(gen)), 99999):>5}" if is_num(gen) else f"{'-':>5}"
+                live = f"  {ts} tok/s {gen} tok"
+            elif word == "prefill":
+                live = ("  read " + k_field(s.get("prefill_done"), 999999.0) + "/"
+                        + k_field(s.get("prompt_tokens"), 999999.0))
+            ctx = f"{min(n_ctx / 1000, 9999):.0f}k" if is_num(n_ctx) and n_ctx > 0 else "-"
+            lines.append(f"{prefix}{word:<7} {k_field(used, cap)}/{ctx} "
+                         f"{bar_bare(frac, 16)}{live}".rstrip())
+            recs = (eng or {}).get("requests")
+            rec = next((r for r in (recs if isinstance(recs, list) else []) if isinstance(r, dict)
+                        and rec_owner(r, start_slot) == sid), None)
+            held = rec   # a record listed now is shown now, whatever the row's id is made of
+            if isinstance(sid, (bool, int, float, str)):   # an unusable id cannot index the holds
+                if rec is not None:
+                    last_rec[sid] = rec   # the record may drop out of /metrics while the slot rests: hold it
+                else:
+                    held = last_rec.get(sid)
+            detail = slot_last(held)
+            if not ONCE and sys.stdout.isatty():
+                detail = "\033[2m" + detail + "\033[0m"   # the last request is history: dim it
+            lines.append(detail)
+            continue
+        nt = s.get("next_token")
+        nt = nt[0] if isinstance(nt, list) and nt else (nt or {})
+        dec = nt.get("n_decoded", 0) or 0
+        used = (s.get("n_prompt_tokens", 0) or 0) + dec
+        key = f"slot{sid}"
+        live = ""
+        if s.get("is_processing") and key in PREV:
+            pdec, pt = PREV[key]
+            if dec >= pdec and now > pt:
+                live = f"  gen now {(dec - pdec) / (now - pt):6.1f} tok/s"
+        PREV[key] = (dec, now)
+        prefix = f"Slot {sid}     "
         lines.append(f"{prefix}{state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
-        if ENGINE == "basalt":   # every Basalt slot gets its detail line, busy or idle: static layout
-            lines.append(slot_detail(s, len(prefix)))
 
     lines.extend(gpu(gpu_indices()).splitlines())
     lines.append("-" * 72)
