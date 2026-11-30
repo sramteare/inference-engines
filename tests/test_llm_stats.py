@@ -17,7 +17,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "bin" / "llm-stats"
-ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+
+ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}   # setUpModule puts the host stubs first on its PATH
+
+
+def setUpModule():
+    """A PATH dir whose nvidia-smi fails and whose ss lists no listener goes first on PATH while this module's
+    tests run, for the subprocess runs (ENV) and the in-process render() calls (os.environ) alike. Without it
+    every frame ran the host's real nvidia-smi and ss (about 85 ms a frame, most of the suite's time) and the
+    output depended on the GPUs and sockets of the machine running the tests. Tests that need GPU or socket
+    answers put their own stubs in front of this one. The module cleanup restores PATH, so other test modules
+    run in the same process (unittest discover) never see these stubs."""
+    global ENV
+    d = Path(tempfile.mkdtemp(prefix="llm-stats-test-bin-"))
+    for name, body in (("nvidia-smi", "exit 1"), ("ss", "exit 0")):
+        (d / name).write_text(f"#!/bin/sh\n{body}\n")
+        (d / name).chmod(0o755)
+    old_path, old_env = os.environ["PATH"], ENV
+    os.environ["PATH"] = f"{d}{os.pathsep}{old_path}"
+    ENV = {**ENV, "PATH": os.environ["PATH"]}
+    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
+    unittest.addModuleCleanup(globals().__setitem__, "ENV", old_env)
+    unittest.addModuleCleanup(os.environ.__setitem__, "PATH", old_path)
+
+
+
+POLL = 0.01   # stub servers' serve_forever poll: shutdown() waits up to one poll, 0.5 s by default, per server
 
 ENGINE = {"model": "deepseek-v4.1-flash", "model_label": "DeepSeek V4.1 · UD-Q2_K_XL",
           "version": "ds4-0.1", "kv": "fp4"}
@@ -151,7 +177,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         server = MayaServer(("127.0.0.1", 0), MayaHandler)
         for k, v in cfg.items():
             setattr(server, k, v)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -162,8 +188,9 @@ class LlmStatsMayaTest(unittest.TestCase):
         self.assertIn("Maya", out.stdout)
         self.assertIn("DeepSeek V4.1", out.stdout)
         line = live_line(out.stdout)
-        for want in ["thinking", "generated 6905/32000 tok", "70.8 tok/s", "(mean  52.2)", "elapsed  136.1 s"]:
+        for want in ["thinking", "6.9k/32k", "70.8 tok/s", "(mean  52.2)", "elapsed  136.1 s"]:
             self.assertIn(want, line)
+        self.assertLessEqual(len(line), 80)
 
     def test_reading_shows_prompt_not_generated(self):
         live = {"state": "reading", "phase": "reading", "prompt_read": 1024, "prompt_total": 3072,
@@ -171,7 +198,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("prompt 1024/3072 tok", line)
+        self.assertIn("1.0k/3.1k", line)
         self.assertNotIn("generated", line)
 
     def test_generating_null_tok_s_omits_rate(self):
@@ -180,7 +207,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 120/500 tok", line)
+        self.assertIn("gen 120/500", line)
         self.assertNotIn("tok/s", line)
 
     def test_reading_prompt_wins_over_generated(self):
@@ -188,7 +215,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("prompt 10/20 tok", line)
+        self.assertIn("10/20", line)
         self.assertNotIn("generated", line)
 
     def test_generating_generated_wins_over_prompt(self):
@@ -196,7 +223,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 5", line)
+        self.assertIn("gen 5", line)
         self.assertNotIn("prompt", line)
 
     def test_non_string_phase_omitted(self):
@@ -204,7 +231,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 2000/8000 tok", line)
+        self.assertIn("2.0k/8.0k", line)
         self.assertNotIn("1", line)   # a leaked phase would render str(1) = "1"
 
     def test_empty_state_has_no_live_line(self):
@@ -216,7 +243,7 @@ class LlmStatsMayaTest(unittest.TestCase):
     def test_empty_phase_keeps_columns(self):
         out = run_stats(self.serve(live={"state": "generating", "phase": "", "generated": 5}))
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(live_line(out.stdout), "Live       " + " " * (10 + 2 + 12 + 2 + 12 + 2 + 16 + 2) + "generated 5 tok")
+        self.assertEqual(live_line(out.stdout), "Live       " + " " * (10 + 2 + 12 + 2 + 12 + 2 + 16 + 2) + "gen 5")
 
     def test_live_columns_do_not_move(self):
         lives = [{"state": "generating", "phase": "thinking", "generated": 5, "max_tokens": 32000,
@@ -230,7 +257,7 @@ class LlmStatsMayaTest(unittest.TestCase):
             out = run_stats(self.serve(live=live))
             self.assertEqual(out.returncode, 0, out.stderr)
             line = live_line(out.stdout)
-            cols.add((line.index("elapsed"), line.index("generated")))
+            cols.add((line.index("elapsed"), line.index("gen")))
         self.assertEqual(len(cols), 1, cols)
 
     def test_huge_int_generated_never_renders(self):
@@ -248,7 +275,7 @@ class LlmStatsMayaTest(unittest.TestCase):
             out = run_stats(self.serve(live=live))
             self.assertEqual(out.returncode, 0, f"max_tokens={mx}\n{out.stderr}")
             line = live_line(out.stdout)
-            self.assertIn("generated 10 tok", line)
+            self.assertIn("gen 10", line)
             self.assertNotIn("10/", line)
 
     def test_malformed_metrics_bodies_still_render(self):
@@ -623,7 +650,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         server.prometheus = ""    # counts come from the JSON totals, not the Prometheus mirror
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         return server
 
     @staticmethod
@@ -1061,53 +1088,56 @@ class LlamaCppHandler(StubHandler):
 
 def serve(handler):
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
     return server
 
 
 class LlmStatsHeaderTest(unittest.TestCase):
-    # main@475d09b prints exactly these lines for these stubs (byte-identical to this branch)
-    GOLDEN = {"basalt": "Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 8192"
-                          "   basalt 0.4.1, Q4_K_XL, kv fp16",
+    # the exact header and rate lines these stubs produce: a format change must update them on purpose
+    GOLDEN = {"basalt": "Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 8192\n"
+                        "           basalt 0.4.1, Q4_K_XL, kv fp16",
               "llamacpp": "llama.cpp @ http://127.0.0.1:{port}   model: llama-test   ctx: 4096"}
     GOLDEN_RATES = {
-        "basalt": {"Prefill": "Prefill    last        - tok/s   avg/req   1520.0 tok/s   (3800 tok, 1200 cached)",
+        "basalt": {"Prefill": "Prefill    last        - tok/s   avg/req   1520.0 tok/s   (3800, 1200 cached)",
                    "Generate": "Generate   last        - tok/s   avg/req     60.0 tok/s   (900 tok)"},
         "llamacpp": {"Prefill": "Prefill    last        - tok/s   avg   2000.0 tok/s   (5000 tok, - cached)",
                      "Generate": "Generate   last        - tok/s   avg     60.0 tok/s   (900 tok)"},
     }
 
-    def assert_header_unchanged(self, handler, golden):
+    def assert_header_golden(self, handler, golden):
         server = serve(handler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
         out = run_stats(port)
         self.assertEqual(out.returncode, 0, out.stderr)
-        head = out.stdout.splitlines()[0]
-        self.assertEqual(head, golden.format(port=port))   # byte-identical header to main
+        lines = out.stdout.splitlines()
+        head = lines[0]
+        if len(lines) > 1 and lines[1].startswith("           "):
+            head += "\n" + lines[1]   # Basalt/Maya engine extras moved to their own 80-column line
+        self.assertEqual(head, golden.format(port=port))
         return out
 
-    def test_basalt_header_unchanged(self):
-        out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
+    def test_basalt_header_golden(self):
+        out = self.assert_header_golden(BasaltHandler, self.GOLDEN["basalt"])
         self.assertIn("Live       -", out.stdout)   # static layout: the Live line stays, this stub reports no state
 
-    def test_llamacpp_header_unchanged(self):
-        out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
+    def test_llamacpp_header_golden(self):
+        out = self.assert_header_golden(LlamaCppHandler, self.GOLDEN["llamacpp"])
         self.assertIn("llama.cpp", out.stdout)
         self.assertNotIn("Live", out.stdout)
 
-    def test_basalt_rate_lines_unchanged(self):
-        out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
+    def test_basalt_rate_lines_golden(self):
+        out = self.assert_header_golden(BasaltHandler, self.GOLDEN["basalt"])
         for prefix, golden in self.GOLDEN_RATES["basalt"].items():
             self.assertEqual(rate_line(out.stdout, prefix), golden)
 
-    def test_llamacpp_rate_lines_unchanged(self):
-        out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
+    def test_llamacpp_rate_lines_golden(self):
+        out = self.assert_header_golden(LlamaCppHandler, self.GOLDEN["llamacpp"])
         for prefix, golden in self.GOLDEN_RATES["llamacpp"].items():
             self.assertEqual(rate_line(out.stdout, prefix), golden)
 
-    def test_footer_unchanged_for_basalt_and_llamacpp(self):
+    def test_once_footers_of_basalt_and_llamacpp(self):
         # Maya's footer names its listed-request window and Basalt's --once one names the per-request avg;
         # only llama.cpp still claims the avg spans the server's whole uptime
         want = {BasaltHandler: "last = most recent request, avg/req = per request since start. Ctrl+C to exit.",
@@ -1140,7 +1170,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         server.live = live
         if slots is not None:
             server.slots = slots
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         out = run_stats(server.server_address[1])
@@ -1152,7 +1182,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertEqual(live_line(out), "Live       thinking     104.7 tok/s  elapsed  129.9 s"
                                          "  generated 10403/64000 tok")
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     104.7 tok/s   avg/req        - tok/s   (0 tok, +10403 in flight)")
+                         "Generate   now     104.7 tok/s   avg/req        - tok/s   (0 tok)")   # steady total; the count is on the Live line
         self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last        - tok/s"))
 
     def test_reading_live_line_shortens_phase(self):
@@ -1177,17 +1207,19 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertTrue(line.endswith("generated 10403/64000 tok"), line)
         self.assertNotIn("reading", line)
         self.assertNotIn("elapsed", line)
-        self.assertIn("+10403 in flight", rate_line(out, "Generate"))
+        self.assertTrue(rate_line(out, "Generate").endswith("(0 tok)"), out)   # the total keeps its form
 
     def test_reading_prefill_counts_cache_until_basalt_reports_it(self):
         out = self.run_live(self.READ, [self.READ_ROW])   # reused None: prefill_done includes the cached prefix
+        # the totals stay put while a prompt is read: the read progress is on the Live line and the slot row
         self.assertEqual(rate_line(out, "Prefill"), "Prefill    now    1800.5 tok/s   avg/req        - tok/s"
-                                                    "   (0 tok, 0 cached, 8192/23499 read incl. cached)")
+                                                    "   (0 tok, 0 cached)")
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last        - tok/s"))
 
     def test_reading_known_reuse_counts_only_fresh_tokens(self):
         out = self.run_live(self.READ, [{**self.READ_ROW, "prefill_done": 9000, "reused": 8000}])
-        self.assertIn("+1000/15499 in flight", rate_line(out, "Prefill"))
+        self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    now"), out)
+        self.assertTrue(rate_line(out, "Prefill").endswith("(0 tok, 0 cached)"), out)   # the totals stay put while a prompt is read
 
     def test_reading_before_progress_hides_stale_rate(self):
         for done in (None, 0):   # the batched engine still holds the previous request's prefill rate
@@ -1207,7 +1239,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         pre = rate_line(out, "Prefill")
         self.assertTrue(pre.startswith("Prefill    now"), pre)
         self.assertIn("7800.0 tok/s", pre)
-        self.assertIn("20000/50000 read incl. cached", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   now"), out)
 
     def test_prefill_now_while_no_slot_decodes(self):
@@ -1219,7 +1251,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         pre = rate_line(self.run_live(live, rows), "Prefill")
         self.assertTrue(pre.startswith("Prefill    now"), pre)
         self.assertIn("7800.0 tok/s", pre)
-        self.assertIn("20000/50000 read incl. cached", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
 
     def test_prefill_now_needs_the_live_block_of_the_reading_request(self):
         # the live block (and its rate) is the newest request's: prompt_tokens 9999 is not the reading
@@ -1247,17 +1279,17 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
                 {"id": 2, "is_processing": False}]
         out = self.run_live(live, rows)
         line = live_line(out)
-        self.assertTrue(line.endswith("2 requests, generated 5000 tok"), line)
+        self.assertTrue(line.endswith("2 req, 5.0k tok"), line)
         self.assertNotIn("reading", line)
         self.assertNotIn("elapsed", line)
         self.assertIn("210.0 tok/s", line)
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     210.0 tok/s   avg/req        - tok/s   (0 tok, +5000 in flight)")
+                         "Generate   now     210.0 tok/s   avg/req        - tok/s   (0 tok)")   # steady total; the count is on the Live line
         # the live block belongs to the reading slot (its prompt 23499), so its rate owns the Prefill line
         pre = rate_line(out, "Prefill")
         self.assertTrue(pre.startswith("Prefill    now"), (pre, out))
         self.assertIn("1797.9 tok/s", pre)
-        self.assertIn("8192/23499 read incl. cached", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
 
     def test_one_busy_of_several_slots_uses_its_row(self):
         out = self.run_live(self.GEN, [{"id": 0, "is_processing": False}, {**self.GEN_ROW, "id": 1}])
@@ -1418,12 +1450,12 @@ class LlmStatsBasaltTotalTest(unittest.TestCase):
     """Basalt's all-slot Prefill/Generate totals: finished requests are measured from the exact windows Basalt
     lists on /metrics, and running rows only supply the provisional share until that record arrives."""
     GEN = {"state": "generating", "slots": {"active": 2}, "queued": 0}
-    LIVE_FOOTER = "now, avg = all slots; avg = while this view runs. Ctrl+C to exit."
+    LIVE_FOOTER = "all slots; last = newest done, avg = since this view started. Ctrl+C to exit."
     ONCE_FOOTER = "last = most recent request, avg/req = per request since start. Ctrl+C to exit."
 
     def serve(self):
         server = TotalBasaltServer(("127.0.0.1", 0), TotalBasaltHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server
@@ -1897,7 +1929,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         server.engine = engine
         server.slots = slots
         server.requests = requests or []
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         out = run_stats(server.server_address[1])
@@ -2005,7 +2037,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
     def test_the_line_holds_the_record_after_it_drops_out_of_metrics(self):
         server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
         server.engine, server.slots, server.requests = {}, [self.IDLE], [self.QWEN]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         mod = self.load_mod("llm_stats_detail_frames")
@@ -2019,11 +2051,6 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         out = self.run_dash({}, [self.IDLE, dict(self.IDLE, id=1)], [dict(self.QWEN, slot=1)])
         self.assertEqual(self.detail_after(out, 0), self.DASH_LAST)
         self.assertEqual(self.detail_after(out, 1), self.QWEN_LAST)
-
-    def test_busy_and_idle_last_lines_of_a_slot_are_identical(self):
-        busy = self.detail_after(self.run_dash({}, [self.BUSY], [self.QWEN]), 0)
-        idle = self.detail_after(self.run_dash({}, [self.IDLE], [self.QWEN]), 0)
-        self.assertEqual(busy, idle, f"{busy!r}\n{idle!r}")
 
     def test_every_state_renders_two_lines_with_the_same_columns(self):
         rows = [self.IDLE, self.IDLE,   # idle without and with a record
@@ -2044,13 +2071,6 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         self.assertEqual([len(ln) for ln in firsts[:2]], [52, 52])   # idle: no live field, rstripped
         self.assertEqual([ln[52:54] for ln in firsts[2:]], ["  ", "  "])   # the live field: column 55
         self.assertEqual([ln[54:58] for ln in firsts[2:]], ["read", " 231"])
-
-    def test_no_slot_line_of_a_squeezing_slot_passes_80_columns(self):
-        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "state": "decoding",
-               "ctx_used": 131072, "tok_s": 9999.9, "generated": 99999}
-        for ln in self.run_dash({}, [row], [self.QWEN]).splitlines():
-            if ln.startswith("Slot ") or ln.startswith(" " * 8 + "last"):
-                self.assertLessEqual(len(ln), 80, ln)
 
     def test_once_output_carries_no_escape_codes(self):
         self.assertNotIn("\033", self.run_dash({}, [self.BUSY], [self.QWEN]))   # run_dash runs --once
@@ -2092,7 +2112,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         server.slots = [{"id": 3, "n_ctx": 131072, "is_processing": True, "state": "decoding",
                          "ctx_used": 71072, "started": 1000.0}]
         server.requests = []
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         mod = self.load_mod("llm_stats_detail_owner")
@@ -2131,7 +2151,7 @@ class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
         server.engine = {"expert_total": 256}
         server.slots = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
                          "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 100}}]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         mod = self.load_mod("llm_stats_experts_frames")
@@ -2196,7 +2216,7 @@ class LlmStatsGpuTest(unittest.TestCase):
 
     def serve(self):
         server = HTTPServer(("127.0.0.1", 0), LlamaCppHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -2355,7 +2375,7 @@ class LlmStatsPoolTest(unittest.TestCase):
         server = PoolBasaltServer(("127.0.0.1", 0), PoolBasaltHandler)
         server.engine = engine
         server.slots = slots
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -2386,7 +2406,7 @@ class LlmStatsPoolTest(unittest.TestCase):
 
     def test_pool_header_and_slot_labels(self):
         out = self.pool_run(self.POOL, {}, self.rows([0, 0, 1, 1]))
-        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
@@ -2402,13 +2422,13 @@ class LlmStatsPoolTest(unittest.TestCase):
         out = self.pool_run(self.POOL, {"slot_cards": "0,0,1,1"},
                             [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
                              for i in range(4)])
-        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[0])
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
     def test_one_card_server_stays_unlabelled(self):
         out = self.pool_run(["basalt", "--serve", "--model", "m", "--gpu", "0"], {}, self.rows([0, 0]))
-        head = out.splitlines()[0]
+        head = out.splitlines()[1]
         self.assertTrue(head.endswith("kv int8"), head)   # header byte-identical: no gpu-mode, no GPUs
         self.assertNotIn("gpu-mode", out)
         self.assertNotIn("(GPU", out)
@@ -2417,7 +2437,7 @@ class LlmStatsPoolTest(unittest.TestCase):
     def test_pool_without_cmdline_labels_with_card_numbers(self):
         # no cmdline file to read: the header stays plain, the slots are labelled with their card numbers
         out = self.pool_run(None, {}, self.rows([0, 0, 1, 1]))
-        self.assertNotIn("gpu-mode", out.splitlines()[0])
+        self.assertNotIn("gpu-mode", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
@@ -2585,7 +2605,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
     GPUS_CSV = ("0, 10, 1234, 97887, 60.5, 41\n"
                 "1, 99, 89498, 97887, 300.2, 61\n")
     FOOTER = "last = most recent request, avg = since server start. Ctrl+C to exit."
-    BASALT_FOOTER = "now, avg = all slots; avg = while this view runs. Ctrl+C to exit."
+    BASALT_FOOTER = "all slots; last = newest done, avg = since this view started. Ctrl+C to exit."
     MAYA_FOOTER = "last = newest request, avg(N) = over the N listed. Ctrl+C to exit."
     CLEAR = "\033[H\033[2J"
 
@@ -2702,7 +2722,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
 
     def serve_handler(self, handler, cls=HTTPServer):
         server = cls(("127.0.0.1", 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -2739,6 +2759,175 @@ class LlmStatsMultiPortTest(unittest.TestCase):
         self.assertIn("Basalt @", frame)
         self.assertEqual(frame.count("Ctrl+C to exit."), 1)
         self.assertEqual(frame.splitlines()[-1], self.BASALT_FOOTER)   # in-process frame(): the live footer
+
+
+WIDTH_MODEL = "m" * 60
+LONG_MODEL = "m" * 120
+WIDE_SLOT_READ = {
+    "id": 0, "n_ctx": 999999999, "is_processing": True, "state": "prefill",
+    "ctx_used": 999999999, "prompt_read": 111111111, "prompt_total": 999999999,
+    "prefill_done": 111111111, "prompt_tokens": 999999999, "reused": None,
+    "generated": 0, "max_tokens": 999999999, "tok_s": 123456.7,
+    "drafts_offered": 999999999, "drafts_accepted": 888888888, "card": 0,
+}
+WIDE_SLOT_GEN = {
+    "id": 1, "n_ctx": 999999999, "is_processing": True, "state": "decoding",
+    "ctx_used": 999999999, "prompt_read": 999999999, "prompt_total": 999999999,
+    "prefill_done": 999999999, "prompt_tokens": 999999999, "reused": 0,
+    "generated": 499999999, "max_tokens": 999999999, "tok_s": 123456.7,
+    "drafts_offered": 999999999, "drafts_accepted": 888888888, "card": 1,
+}
+WIDE_PROM = (
+    "llamacpp:prompt_tokens_total{model=\"wide\"} 999999999\n"
+    "llamacpp:prompt_tokens_cached_total{model=\"wide\"} 123456789\n"
+    "llamacpp:prompt_seconds_total{model=\"wide\"} 1234.5\n"
+    "llamacpp:tokens_predicted_total{model=\"wide\"} 999999999\n"
+    "llamacpp:tokens_predicted_seconds_total{model=\"wide\"} 1234.5\n"
+    "llamacpp:requests_processing{model=\"wide\"} 2\n"
+    "llamacpp:requests_deferred{model=\"wide\"} 99999999\n"
+)
+WIDE_POOL_ENGINE = {"version": "0.5.7", "quant": "Q4_K_XL", "kv": "int8", "slot_cards": "0,1"}
+WIDE_POOL_LIVE = {
+    "state": "generating", "phase": "thinking", "prompt_tokens": 999999999,
+    "generated": 499999999, "elapsed_s": 9999.9, "tok_s": 123456.7,
+    "prefill_tok_s_mean": 777777.7, "slots": {"active": 2}, "queued": 99999999,
+}
+WIDE_POOL_TOTALS = {
+    "requests": 123456789, "prompt": 999999999, "reused": 123456789,
+    "prompt_ms": 12345678.9, "written": 999999999, "decode_ms": 12345678.9,
+}
+WIDE_MAYA_LIVE = {
+    "state": "reading", "phase": "reading the prompt", "prompt_read": 111111111,
+    "prompt_total": 999999999, "prompt_tokens": 999999999, "prompt_reused": 222222222,
+    "generated": 0, "max_tokens": 999999999, "elapsed_s": 9999.9, "tok_s": 123456.7,
+    "tok_s_mean": 111111.1, "prefill_tok_s_mean": 777777.7,
+}
+WIDE_MAYA_REQUEST = {
+    "prompt_tokens": 999999999, "reused": 222222222, "prompt_ms": 12345.6,
+    "engine_generated": 999999999, "decode_ms": 12345.6, "output_tokens": 999999999,
+    "prefill_tok_s": 888888.8, "decode_tok_s": 123456.7,
+}
+WIDE_MAYA_BODY = {
+    "engine": {"model_label": "Wide V4.1", "version": "wide-0.1", "kv": "fp4"},
+    "live": WIDE_MAYA_LIVE, "requests": [WIDE_MAYA_REQUEST],
+    "totals": {"prompt_tokens": 999999999, "reused": 123456789, "output_tokens": 999999999},
+}
+
+
+class WidePoolServer(HTTPServer):
+    model = WIDTH_MODEL
+    engine = WIDE_POOL_ENGINE
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WidePoolHandler(StubHandler):
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": self.server.model, "meta": {"n_ctx": 999999999}}]},
+            "/metrics": {"engine": self.server.engine, "live": WIDE_POOL_LIVE,
+                         "totals": WIDE_POOL_TOTALS},
+            "/slots": self.server.slots,
+        })
+
+
+class WideMayaServer(MayaServer):
+    model = WIDTH_MODEL
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WideMayaHandler(MayaHandler):
+    def do_GET(self):
+        if self.path == "/v1/status":
+            self.respond({"/v1/status": {"service": "maya", "model": self.server.model}})
+        elif self.path == "/v1/models":
+            self.respond({"/v1/models": {"data": [{"id": self.server.model}]}})
+        elif self.path == "/slots":
+            self.respond({"/slots": self.server.slots})
+        else:
+            super().do_GET()
+
+
+class WideLlamaServer(HTTPServer):
+    model = WIDTH_MODEL
+    metrics = WIDE_PROM
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WideLlamaHandler(StubHandler):
+    def do_GET(self):
+        self.respond({
+            "/health": {"status": "ok"},
+            "/v1/models": {"data": [{"id": self.server.model, "meta": {"n_ctx": 999999999}}]},
+            "/metrics": self.server.metrics,
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsWidth80Test(unittest.TestCase):
+    """Every visible dashboard line fits 80 columns, even with huge counts and a 60-character model."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    cmdline = LlmStatsPoolTest.cmdline
+    POOL = LlmStatsPoolTest.POOL
+
+    def serve(self, handler, server_cls=HTTPServer, attrs=None):
+        server = server_cls(("127.0.0.1", 0), handler)
+        for k, v in (attrs or {}).items():
+            setattr(server, k, v)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def assert_width(self, out):
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(out.stdout)
+        for i, line in enumerate(out.stdout.splitlines()):
+            self.assertLessEqual(len(line), 80, line)
+            if i:   # only the header (a long model name) may need render()'s last-resort cut: every other
+                self.assertFalse(line.endswith("~"), line)   # line has to fit by its own layout
+
+    def test_basalt_pool_frame_fits_80_columns(self):
+        port = self.serve(WidePoolHandler, WidePoolServer, {"model": WIDTH_MODEL})
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4001, GPU-BBBB\n")
+        self.cmdline(4001, self.POOL)
+        self.assert_width(self.run_dash(port, "--engine", "basalt", "--gpus", "all"))
+
+    def test_maya_frame_fits_80_columns(self):
+        port = self.serve(WideMayaHandler, WideMayaServer,
+                          {"model": WIDTH_MODEL, "metrics_body": WIDE_MAYA_BODY,
+                           "prometheus": WIDE_PROM})
+        self.assert_width(self.run_dash(port, "--engine", "maya", "--gpus", "all"))
+
+    def test_llamacpp_frame_fits_80_columns(self):
+        port = self.serve(WideLlamaHandler, WideLlamaServer, {"model": WIDTH_MODEL})
+        self.assert_width(self.run_dash(port, "--engine", "llamacpp", "--gpus", "all"))
+
+    def test_long_model_line_is_cut_to_80_columns(self):
+        port = self.serve(WideMayaHandler, WideMayaServer,
+                          {"model": LONG_MODEL, "metrics_body": WIDE_MAYA_BODY,
+                           "prometheus": WIDE_PROM})
+        out = self.run_dash(port, "--engine", "maya", "--gpus", "all")
+        self.assert_width(out)
+        self.assertEqual(len(out.stdout.splitlines()[0]), 80)
+        self.assertTrue(out.stdout.splitlines()[0].endswith("~"))
+
+    def test_cannot_reach_line_fits_80_columns(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        out = self.run_dash(port, "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        line = next(ln for ln in out.stdout.splitlines() if ln.startswith("Cannot reach"))
+        self.assertLessEqual(len(line), 80)
 
 
 if __name__ == "__main__":

@@ -426,17 +426,34 @@ def short_phase(p):
     return p if len(p) <= 10 else p[:9] + "~"
 
 
-def live_line(phase, ts, el, progress, mean=None, show_mean=False):
+def live_line(phase, ts, el, progress, mean=None, show_mean=False, compact=None):
     """The Live line as fixed-width columns (phase, rate, [mean], elapsed), then the variable-length progress last,
-    so a refresh never moves a column, in 80 columns for a typical Basalt line. None when there is nothing to show."""
+    so a refresh never moves a column, in 80 columns for a typical Basalt line. None when there is nothing to show.
+    compact shortens only the progress when the full line would pass 80 columns."""
     phase = short_phase(phase)
     if not (phase or is_num(ts) or (show_mean and is_num(mean)) or is_num(el) or progress):
         return None
-    cols = [f"{phase:<10}", f"{ts:6.1f} tok/s" if is_num(ts) else " " * 12]
-    if show_mean:
-        cols.append(f"(mean {mean:5.1f})" if is_num(mean) else " " * 12)
-    cols += [f"elapsed {el:6.1f} s" if is_num(el) else " " * 16, progress]
-    return ("Live       " + "  ".join(cols)).rstrip()
+
+    def col(v, w):   # v in exactly w characters: a tenth while it fits, then whole, then a bound
+        t = f"{v:{w}.1f}"
+        t = t if len(t) <= w else f"{v:{w}.0f}"
+        return t if len(t) <= w else ">" + "9" * (w - 1)
+
+    def build(p):
+        cols = [f"{phase:<10}", f"{col(ts, 6)} tok/s" if is_num(ts) else " " * 12]
+        if show_mean:
+            cols.append(f"(mean {col(mean, 5)})" if is_num(mean) else " " * 12)
+        cols += [f"elapsed {col(el, 6)} s" if is_num(el) else " " * 16, p]
+        return ("Live       " + "  ".join(cols)).rstrip()
+
+    line = build(progress)
+    if compact and len(line) > 80:
+        for p in (compact if isinstance(compact, (list, tuple)) else [compact]):
+            if p and p != progress:
+                line = build(p)
+                if len(line) <= 80:
+                    break
+    return line
 
 
 def gen_progress(gen, mx):
@@ -444,6 +461,20 @@ def gen_progress(gen, mx):
     if not is_num(gen):
         return ""
     return f"generated {num(gen)}" + (f"/{num(mx)}" if is_num(mx) and mx > 0 else "") + " tok"
+
+
+def gen_progress_compact(gen, mx, label=True):
+    """'gen N[/max]' or 'N[/max]', or "" when N is unknown; the 80-column fallback for gen_progress()."""
+    if not is_num(gen):
+        return ""
+    return ("gen " if label else "") + maya_short(gen) + (f"/{maya_short(mx)}" if is_num(mx) and mx > 0 else "")
+
+
+def prompt_progress_compact(read, total, label=True):
+    """'prompt R/T' or 'R/T', or "" when either count is unknown; the 80-column fallback for a prompt line."""
+    if not (is_num(read) and is_num(total)):
+        return ""
+    return ("prompt " if label else "") + f"{maya_short(read)}/{maya_short(total)}"
 
 
 def maya_ctx_used(lv, reqs):
@@ -849,7 +880,18 @@ def render():
             ENGINE = None  # server may be restarting or swapped: re-detect next frame
             PREV.clear()
         reset_totals()   # nothing can be measured while the server is unreachable: the totals start over
-        return f"Cannot reach {BASE} ({e}).{hint}"
+        reason = str(getattr(e, "reason", None) or e)
+        if is_num(getattr(e, "code", None)):   # an HTTPError: its status says more than the reason alone
+            reason = f"HTTP {e.code} {reason}"
+        line = f"Cannot reach {BASE} ({reason})."
+        if len(line) > 80:
+            prefix = f"Cannot reach {BASE} ("
+            room = 80 - len(prefix) - len(").")
+            reason = reason[:room - 1] + "~" if room > 1 else "~"
+            line = f"{prefix}{reason})."
+            if len(line) > 80:
+                line = line[:79] + "~"
+        return line + hint
     model, ctx = server_info()
     try:
         slots = get("/slots")
@@ -863,6 +905,7 @@ def render():
 
     lines = []
     head = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: {model}   ctx: {ctx if ctx else '-'}"
+    head_extra = ""   # Basalt/Maya engine extras on a second line, so the header fits 80 columns
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
@@ -871,13 +914,15 @@ def render():
                                       e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else "",
                                       f"gpu-mode {mode}" if mode else "",
                                       f"GPUs {gpus}" if mode and gpus else ""] if x)
-        head += f"   {extra}" if extra else ""
+        head_extra = extra
     elif ENGINE == "maya":
         e = (eng or {}).get("engine") or {}
         extra = ", ".join(x for x in [str(e.get("model_label") or ""), str(e.get("version") or ""),
                                       f"kv {e['kv']}" if e.get("kv") else ""] if x)
-        head += f"   {extra}" if extra else ""
+        head_extra = extra
     lines.append(head)
+    if ENGINE in ("basalt", "maya"):   # static layout: the extras line stays, blank while nothing is known
+        lines.append(f"           {head_extra}" if head_extra else "")
     lines.append("-" * 72)
     lines.append(f"Load       processing: {num(m.get('requests_processing'))}   "
                  f"queued: {num(m.get('requests_deferred'))}")
@@ -889,11 +934,15 @@ def render():
             pr, pt = lv.get("prompt_read"), lv.get("prompt_total")
             if state == "reading" and is_num(pr) and is_num(pt):
                 prog = f"prompt {num(pr)}/{num(pt)} tok"   # Maya sets these only while reading
+                prog_k = [prompt_progress_compact(pr, pt), prompt_progress_compact(pr, pt, False)]
             else:
-                prog = gen_progress(lv.get("generated"), lv.get("max_tokens"))
+                gen = lv.get("generated")
+                mx = lv.get("max_tokens")
+                prog = gen_progress(gen, mx)
+                prog_k = [gen_progress_compact(gen, mx), gen_progress_compact(gen, mx, False)]
             ts = lv.get("tok_s")
             ln = live_line(lv.get("phase"), ts, lv.get("elapsed_s"), prog,
-                           mean=lv.get("tok_s_mean") if is_num(ts) else None, show_mean=True)
+                           mean=lv.get("tok_s_mean") if is_num(ts) else None, show_mean=True, compact=prog_k)
             if ln:
                 lines.append(ln)
     elif ENGINE == "basalt":
@@ -905,8 +954,10 @@ def render():
         multi = len(busy) > 1   # live's tok_s sums every request, its phase/generated/elapsed are the newest one's only
         gen_all = sum(r["generated"] for r in busy if is_num(r.get("generated")))
         if state in ("reading", "generating") and multi:
-            ln = live_line(None, lv.get("tok_s") if state == "generating" else None, None,
-                           f"{len(busy)} requests, generated {num(gen_all)} tok")
+            prog = f"{len(busy)} requests, generated {num(gen_all)} tok"
+            ln = live_line(None, lv.get("tok_s") if state == "generating" else None, None, prog,
+                           compact=[f"{len(busy)} req, {maya_short(gen_all)} tok",
+                                    f"{len(busy)} req, {maya_short(gen_all)}"])
             if ln:
                 lines.append(ln)
         elif state in ("reading", "generating"):
@@ -917,20 +968,25 @@ def render():
                 done, tot = row.get("prefill_done"), row.get("prompt_tokens")
                 if is_num(done) and is_num(tot):
                     prog = f"prompt {num(done)}/{num(tot)} tok"
+                    prog_k = [prompt_progress_compact(done, tot), prompt_progress_compact(done, tot, False)]
+                elif is_num(lv.get("prompt_tokens")):
+                    prog = f"prompt {num(lv['prompt_tokens'])} tok"
+                    prog_k = [f"prompt {maya_short(lv['prompt_tokens'])}"]   # length only: no read count is known
                 else:
-                    prog = f"prompt {num(lv['prompt_tokens'])} tok" if is_num(lv.get("prompt_tokens")) else ""
+                    prog = prog_k = ""
             else:
-                prog = gen_progress(row["generated"] if is_num(row.get("generated")) else lv.get("generated"),
-                                    row.get("max_tokens"))
+                gen = row["generated"] if is_num(row.get("generated")) else lv.get("generated")
+                mx = row.get("max_tokens")
+                prog = gen_progress(gen, mx)
+                prog_k = [gen_progress_compact(gen, mx), gen_progress_compact(gen, mx, False)]
             ln = live_line(lv.get("phase") if own else None, lv.get("tok_s") if state == "generating" else None,
-                           lv.get("elapsed_s") if own else None, prog)
+                           lv.get("elapsed_s") if own else None, prog, compact=prog_k)
             lines.append(ln if ln else f"Live       {state}")   # static layout: the Live line never comes and goes
         else:   # static layout: Basalt's Live line never comes and goes; a state with no progress line gets
             known = ("idle", "loading", "unloaded", "asleep")   # named when Basalt reports one, else a dash
             lines.append(f"Live       {state}" if state in known else "Live       -")
     pnow = gnow = None   # live rate overrides (Maya, Basalt): shown instead of "last" while a request runs
-    psuf = gsuf = ""     # "in flight" suffixes, only ever set together with their override
-    gsuf_k = ""          # Maya: compact generate suffix, used once the exact one would pass 80 columns
+    psuf = gsuf = psuf_k = gsuf_k = ""   # "in flight" suffixes, exact and compact
     if ENGINE == "maya":   # Maya's counters only move when a request ends
         ptk = lv.get("prompt_tokens")   # the current request's prompt length, set the moment it starts
         pv = lv.get("prefill_tok_s_mean")
@@ -972,13 +1028,18 @@ def render():
         if state in ("reading", "generating") and is_num(pv) and pv > 0 and is_num(pr) and is_num(pt) and 0 < pr <= pt:
             pnow = pv
             if is_num(ru) and 0 <= ru < pt:   # prefill_done includes the cached prefix: count only fresh tokens
-                psuf = f", +{num(max(pr - ru, 0))}/{num(pt - ru)} in flight"
+                fresh = max(pr - ru, 0)
+                total = pt - ru
+                psuf = f", +{num(fresh)}/{num(total)} in flight"
+                psuf_k = f", +{maya_short(fresh)}/{maya_short(total)} in flight"
             elif not is_num(ru):   # Basalt reports the cached prefix only at the first token
                 psuf = f", {num(pr)}/{num(pt)} read incl. cached"
+                psuf_k = f", {maya_short(pr)}/{maya_short(pt)} read"
         if state == "generating" and is_num(ts) and ts >= 0:
             gnow = ts if ts else 0.0   # -0.0 would render "-0.0"
             if is_num(gen) and gen >= 0:
                 gsuf = f", +{num(gen)} in flight"
+                gsuf_k = f", +{maya_short(gen)} in flight"
     if ENGINE == "maya":   # Maya's counters only move when a request ends and a request can span several calls
         pl, pa, pn, gl, ga, gn, prompt, cached, out = maya_figures(eng, m)
         # the count parens shorten until the line fits 80 columns, so 8-digit counts never wrap
@@ -1004,17 +1065,44 @@ def render():
             p_avg = TOT["pre_show"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
             g_avg = TOT["gen_show"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
             a_lab = "avg"
-        lines.append("Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
-                     + f"   ({num(m.get('prompt_tokens_total'))} tok, "
-                     f"{num(m.get('prompt_tokens_cached_total'))} cached{psuf})")
-        lines.append("Generate   " + fmt_rate(gl, g_avg, now=gnow, avg_label=a_lab)
-                     + f"   ({num(m.get('tokens_predicted_total'))} tok{gsuf})")
+        pre = "Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
+        p_tok = m.get('prompt_tokens_total')
+        p_cached = m.get('prompt_tokens_cached_total')
+        pre_base = pre + " "
+        lines.append(pre_base + maya_counts(pre_base, [
+            f"{num(p_tok)} tok, {num(p_cached)} cached{psuf}",
+            f"{num(p_tok)}, {num(p_cached)} cached{psuf}",
+            f"{maya_count(p_tok)} tok, {maya_count(p_cached)} cached{psuf}",
+            f"{maya_count(p_tok)}, {maya_count(p_cached)} cached{psuf_k}",
+            # the totals win over the in-flight progress, so they stay put while a prompt is read; the
+            # progress is on the Live line and the reading slot's row anyway
+            f"{maya_count(p_tok)} tok, {maya_count(p_cached)} cached",
+            f"{maya_count(p_tok)}, {maya_count(p_cached)} cached",
+            psuf_k.lstrip(", ")]))
+        gen_line = "Generate   " + fmt_rate(gl, g_avg, now=gnow, avg_label=a_lab)
+        gen_base = gen_line + " "
+        g_tok = m.get('tokens_predicted_total')
+        # each form of the total is tried before the next one, with its in-flight count first: the total keeps
+        # one form while requests come and go, and the count shows only when it fits beside that form
+        lines.append(gen_base + maya_counts(gen_base, [
+            f"{num(g_tok)} tok{gsuf}",
+            f"{num(g_tok)} tok",
+            f"{maya_count(g_tok)} tok{gsuf_k}",
+            f"{maya_count(g_tok)} tok",
+            f"{maya_count(g_tok)}",
+            gsuf_k.lstrip(", ")]))
     else:
-        lines.append("Prefill    " + fmt_rate(*rate(m, "prompt_tokens_total", "prompt_seconds_total"), now=pnow)
-                     + f"   ({num(m.get('prompt_tokens_total'))} tok, "
-                     f"{num(m.get('prompt_tokens_cached_total'))} cached{psuf})")
-        lines.append("Generate   " + fmt_rate(*rate(m, "tokens_predicted_total", "tokens_predicted_seconds_total"), now=gnow)
-                     + f"   ({num(m.get('tokens_predicted_total'))} tok{gsuf})")
+        # llama.cpp: the same 80-column count ladder as Basalt's (it has no in-flight suffix)
+        pre = "Prefill    " + fmt_rate(*rate(m, "prompt_tokens_total", "prompt_seconds_total"), now=pnow) + " "
+        p_tok, p_cached = m.get("prompt_tokens_total"), m.get("prompt_tokens_cached_total")
+        lines.append(pre + maya_counts(pre, [f"{num(p_tok)} tok, {num(p_cached)} cached",
+                                             f"{num(p_tok)}, {num(p_cached)} cached",
+                                             f"{maya_count(p_tok)} tok, {maya_count(p_cached)} cached",
+                                             f"{maya_count(p_tok)}, {maya_count(p_cached)} cached"]))
+        gen = "Generate   " + fmt_rate(*rate(m, "tokens_predicted_total", "tokens_predicted_seconds_total"),
+                                       now=gnow) + " "
+        g_tok = m.get("tokens_predicted_total")
+        lines.append(gen + maya_counts(gen, [f"{num(g_tok)} tok", f"{maya_count(g_tok)} tok", maya_count(g_tok)]))
     if ENGINE == "basalt":
         off = sum(s["drafts_offered"] for s in slots if s.get("drafts_offered") is not None)
         acc = sum(s["drafts_accepted"] for s in slots if s.get("drafts_accepted") is not None)
@@ -1155,12 +1243,12 @@ def render():
     if ENGINE == "maya":
         footer = "last = newest request, avg(N) = over the N listed. Ctrl+C to exit."
     elif ENGINE == "basalt":
-        footer = ("now, avg = all slots; avg = while this view runs. Ctrl+C to exit." if not ONCE
+        footer = ("all slots; last = newest done, avg = since this view started. Ctrl+C to exit." if not ONCE
                   else "last = most recent request, avg/req = per request since start. Ctrl+C to exit.")
     else:
         footer = "last = most recent request, avg = since server start. Ctrl+C to exit."
     lines.append(footer)
-    return "\n".join(lines)
+    return "\n".join(ln if "\033" in ln or len(ln) <= 80 else ln[:79] + "~" for ln in lines)
 
 
 def rediscover():
