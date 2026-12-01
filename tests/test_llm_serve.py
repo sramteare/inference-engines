@@ -564,24 +564,51 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                             f"{' '.join(args)} deleted an inherited CONFIG_TMP (rc={out.returncode})")
         self.assertEqual(victim_file.read_text(), "hello")
 
-    def test_help_names_basalt_056_builds(self):
+    def test_help_names_basalt_main_build(self):
         port = free_port()
         out = subprocess.run([str(SCRIPT), "--help"], capture_output=True, text=True,
                              timeout=30, env=self.serve_env(port))
         text = out.stdout + out.stderr
         self.assertEqual(out.returncode, 0, text)
-        self.assertIn("~/dev/basalt-builds/basalt-056", text)
-        self.assertIn("~/dev/basalt-builds/basalt-ds41-056", text)
+        self.assertIn("~/dev/basalt-builds/basalt-main", text)
+        self.assertIn("Basalt main", text)
+        self.assertIn("0.5.7", text)
+        self.assertIn("PR #481", text)
+        self.assertIn("all = every visible card", text)
+        self.assertIn("GPU_MODE=MODE", text)
+        self.assertNotIn("~/dev/basalt-builds/basalt-056", text)
+        self.assertNotIn("~/dev/basalt-builds/basalt-ds41-056", text)
         self.assertNotIn("~/dev/engines/basalt", text)
         self.assertNotIn("default: ~/dev/basalt-src", text)
         self.assertNotIn("basalt-ds41-serve", text)
+        self.assertNotIn("auto = every Blackwell", text)
 
-    def test_dry_run_qwen_defaults_to_basalt_056(self):
+    def test_dry_run_qwen_defaults_to_basalt_main(self):
         out = self.run_serve(free_port(), profile="qwen", DRY_RUN="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn(str(self.tmp / "home" / "dev" / "basalt-builds" / "basalt-056" / "bin" / "basalt"),
+        self.assertIn(str(self.tmp / "home" / "dev" / "basalt-builds" / "basalt-main" / "bin" / "basalt"),
                       out.stdout)
         self.assertNotIn("basalt-src", out.stdout)
+
+    def test_dry_run_deepseek_defaults_to_basalt_main(self):
+        # With no BASALT_DS_DIR override deepseek uses the default basalt-main
+        # build, and BASALT_DS_PYTHON defaults inside it too. Materialise the
+        # expected files under the test HOME so deepseek's existence check passes.
+        home = self.tmp / "home"
+        basalt = home / "dev" / "basalt-builds" / "basalt-main" / "bin" / "basalt"
+        basalt.parent.mkdir(parents=True)
+        basalt.write_text("#!/bin/sh\nexit 0\n")
+        basalt.chmod(0o755)
+        ds_python = home / "dev" / "basalt-builds" / "basalt-main" / ".venv" / "bin" / "python"
+        ds_python.parent.mkdir(parents=True)
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        out = self.run_serve(free_port(), profile="deepseek", DRY_RUN="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(str(basalt), out.stdout)
+        self.assertIn(str(ds_python), out.stdout)
+        self.assertNotIn("basalt-056", out.stdout)
+        self.assertNotIn("basalt-ds41-056", out.stdout)
 
     def test_stop_does_not_kill_maya_ds4_lookalike(self):
         # Make global pgrep find nothing, so --stop can never signal a real
@@ -788,12 +815,60 @@ class LlmServeGpuWaitTest(unittest.TestCase):
     def test_qwen_gpus(self):
         if shutil.which("jq") is None:
             self.skipTest("jq not found on this machine")
+        # default: one card, no gpu-mode
         cfg = self.dry_run_config("qwen")
         self.assertEqual(cfg["models"][0]["gpu"], "0")
-        for value, want in (("0", "0"), ("0,1", "0,1"), ("auto", "auto"), ("1,0", "1,0")):
+        self.assertNotIn("gpu-mode", cfg["models"][0])
+        # card numbers and all are accepted (auto is gone)
+        for value, want in (("0", "0"), ("0,1", "0,1"), ("all", "all"), ("1,0", "1,0")):
             gpu = self.dry_run_config("qwen", GPUS=value)["models"][0]["gpu"]
             self.assertEqual(gpu, want, value)
             self.assertIs(type(gpu), str, value)
+        # two or more cards (or all): gpu-mode written, split is the qwen default
+        for value in ("0,1", "1,0", "all"):
+            model = self.dry_run_config("qwen", GPUS=value)["models"][0]
+            self.assertEqual(model["gpu-mode"], "split", value)
+            self.assertIs(type(model["gpu-mode"]), str, value)
+        # one card: no gpu-mode
+        self.assertNotIn("gpu-mode", self.dry_run_config("qwen", GPUS="0")["models"][0])
+        # GPU_MODE overrides the default
+        model = self.dry_run_config("qwen", GPUS="0,1", GPU_MODE="peer")["models"][0]
+        self.assertEqual(model["gpu-mode"], "peer")
+        model = self.dry_run_config("qwen", GPUS="0,1", GPU_MODE="pool")["models"][0]
+        self.assertEqual(model["gpu-mode"], "pool")
+
+    def test_qwen_parallel_default(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        model = self.dry_run_config("qwen")["models"][0]
+        self.assertEqual(model["kv"], "fp16")
+        self.assertNotIn("parallel", model)
+        self.assertNotIn("slot-full-context", model)
+
+    def test_qwen_parallel_two(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        model = self.dry_run_config("qwen", PARALLEL="2")["models"][0]
+        self.assertEqual(model["kv"], "int8")
+        self.assertEqual(model["parallel"], 2)
+        self.assertIs(type(model["parallel"]), int)
+        self.assertIs(model["slot-full-context"], True)
+
+    def test_invalid_parallel(self):
+        basalt_dir = self.tmp / "basalt-dir"
+        (basalt_dir / "bin").mkdir(parents=True)
+        basalt = basalt_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        basalt.chmod(0o755)
+        self.write_holders()
+        for bad in ("0", "9", "x", "2 "):
+            for dry in ("0", "1"):
+                out = self.run_serve(free_port(), profile="qwen", PARALLEL=bad,
+                                     BASALT_DIR=str(basalt_dir), DRY_RUN=dry)
+                self.assertEqual(out.returncode, 1, f"{bad!r}: {out.stdout}{out.stderr}")
+                self.assertIn("PARALLEL must be a number from 1 to 8", out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
 
     def pair_configs(self, stdout):
         # qwen-pair under DRY_RUN prints two blocks: command line,
@@ -818,10 +893,12 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         (path1, first), (path2, second) = blocks
         self.assertTrue(path1.endswith("/basalt-qwen.json"), path1)
         self.assertEqual(first["models"][0]["gpu"], "0")
+        self.assertNotIn("gpu-mode", first["models"][0])
         self.assertEqual(first["server"]["port"], port)
         self.assertNotIn("conversation-cache-dir", first["engine"])
         self.assertTrue(path2.endswith("/basalt-qwen-gpu1.json"), path2)
         self.assertEqual(second["models"][0]["gpu"], "1")
+        self.assertNotIn("gpu-mode", second["models"][0])
         self.assertEqual(second["server"]["port"], port + 1)
         self.assertTrue(
             second["engine"]["conversation-cache-dir"].endswith("qwen-gpu1/conversations"),
@@ -832,6 +909,22 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         blocks = self.pair_configs(out.stdout)
         self.assertEqual(len(blocks), 2, out.stdout)
         self.assertEqual(blocks[1][1]["server"]["port"], port + 77)
+
+    def test_qwen_pair_gpu_mode_not_inherited(self):
+        # qwen-pair starts one single-card server per card, so an exported
+        # GPU_MODE must not reach them: Basalt 0.5.7 would refuse a mode on a
+        # single card, and the configs must never carry a gpu-mode.
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        port = free_port()
+        out = self.run_serve(port, profile="qwen-pair", DRY_RUN="1", GPU_MODE="split")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        blocks = self.pair_configs(out.stdout)
+        self.assertEqual(len(blocks), 2, out.stdout)
+        self.assertEqual(blocks[0][1]["models"][0]["gpu"], "0")
+        self.assertEqual(blocks[1][1]["models"][0]["gpu"], "1")
+        for _, cfg in blocks:
+            self.assertNotIn("gpu-mode", cfg["models"][0])
 
     def test_qwen_pair_bad_port2(self):
         out = self.run_serve(free_port(), profile="qwen-pair", DRY_RUN="1", PORT2="x")
@@ -871,9 +964,11 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         (path1, first), (path2, second) = blocks
         self.assertTrue(path1.endswith("/basalt-qwen.json"), path1)
         self.assertEqual(first["models"][0]["gpu"], "0")
+        self.assertNotIn("gpu-mode", first["models"][0])
         self.assertEqual(first["server"]["port"], port)
         self.assertTrue(path2.endswith("/basalt-deepseek.json"), path2)
         self.assertEqual(second["models"][0]["gpu"], "1")
+        self.assertNotIn("gpu-mode", second["models"][0])
         self.assertEqual(second["server"]["port"], port + 1)
         port = free_port()
         out = self.run_serve(port, profile="duo", DRY_RUN="1", PORT2=str(port + 77), **env)
@@ -997,6 +1092,122 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                     self.assertIn("GPUS must be", out.stderr)
                     self.assertNotIn(MARKER, out.stdout)
         self.assertFalse(self.logs.exists())
+
+    def test_auto_gpus_refuses_before_starting(self):
+        # GPUS=auto was removed in Basalt 0.5.7: it is refused with its own
+        # message, before the GPU wait or any start (also under DRY_RUN).
+        basalt_dir = self.tmp / "basalt-dir"
+        (basalt_dir / "bin").mkdir(parents=True)
+        basalt = basalt_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        basalt.chmod(0o755)
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        self.write_holders()
+        profiles = (
+            ("qwen", {"BASALT_DIR": str(basalt_dir)}),
+            ("deepseek", {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}),
+        )
+        for profile, extra in profiles:
+            for dry in ("0", "1"):
+                out = self.run_serve(free_port(), profile=profile, GPUS="auto",
+                                     DRY_RUN=dry, **extra)
+                self.assertEqual(out.returncode, 1,
+                                 f"{profile} dry={dry}: {out.stdout}{out.stderr}")
+                self.assertIn("auto was removed in Basalt 0.5.7", out.stderr)
+                self.assertNotIn("GPUS must be", out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_invalid_gpu_mode_refuses_before_starting(self):
+        # GPU_MODE must be peer, split or pool; tensor, x and the empty string all
+        # refuse before the GPU wait or any start (also under DRY_RUN). GPUS is
+        # multi-card here, so the mode value itself is what the regex rejects.
+        basalt_dir = self.tmp / "basalt-dir"
+        (basalt_dir / "bin").mkdir(parents=True)
+        basalt = basalt_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        basalt.chmod(0o755)
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        self.write_holders()
+        profiles = (
+            ("qwen", {"BASALT_DIR": str(basalt_dir)}),
+            ("deepseek", {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}),
+        )
+        for profile, extra in profiles:
+            for bad in ("tensor", "x", ""):
+                for dry in ("0", "1"):
+                    out = self.run_serve(free_port(), profile=profile, GPUS="0,1",
+                                         GPU_MODE=bad, DRY_RUN=dry, **extra)
+                    self.assertEqual(out.returncode, 1, f"{profile} {bad!r} dry={dry}: "
+                                                        f"{out.stdout}{out.stderr}")
+                    self.assertIn("GPU_MODE must be peer, split or pool", out.stderr)
+                    self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_gpu_mode_one_card_refuses(self):
+        # A set GPU_MODE needs two or more cards: with a single card Basalt 0.5.7
+        # makes gpu-mode an error, so the launcher refuses it (also under DRY_RUN).
+        basalt_dir = self.tmp / "basalt-dir"
+        (basalt_dir / "bin").mkdir(parents=True)
+        basalt = basalt_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        basalt.chmod(0o755)
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        self.write_holders()
+        profiles = (
+            ("qwen", {"BASALT_DIR": str(basalt_dir)}),
+            ("deepseek", {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}),
+        )
+        for profile, extra in profiles:
+            for mode in ("peer", "split"):
+                for dry in ("0", "1"):
+                    out = self.run_serve(free_port(), profile=profile, GPUS="1",
+                                         GPU_MODE=mode, DRY_RUN=dry, **extra)
+                    self.assertEqual(out.returncode, 1, f"{profile} {mode} dry={dry}: "
+                                                        f"{out.stdout}{out.stderr}")
+                    self.assertIn("GPU_MODE needs GPUS with two or more cards", out.stderr)
+                    self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_gpu_mode_pool_deepseek_refuses(self):
+        # pool is for qwen only: deepseek with GPU_MODE=pool on two cards is
+        # refused before any start (also under DRY_RUN).
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        self.write_holders()
+        out = self.run_serve(free_port(), profile="deepseek", GPUS="0,1",
+                             GPU_MODE="pool", DRY_RUN="1", BASALT_DS_DIR=str(ds_dir),
+                             BASALT_DS_PYTHON=str(ds_python))
+        self.assertEqual(out.returncode, 1, f"{out.stdout}{out.stderr}")
+        self.assertIn("GPU_MODE=pool is for qwen only", out.stderr)
+        self.assertNotIn(MARKER, out.stdout)
 
     def test_qwen_conversation_cache(self):
         if shutil.which("jq") is None:
@@ -1217,11 +1428,20 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         ds_python.chmod(0o755)
         env = {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}
         cfg = self.dry_run_config("deepseek", **env)
+        # default GPUS is 0,1 (two cards): gpu-mode written, peer for deepseek
         self.assertEqual(cfg["models"][0]["gpu"], "0,1")
-        for value, want in (("0", "0"), ("auto", "auto"), ("1,0", "1,0")):
+        self.assertEqual(cfg["models"][0]["gpu-mode"], "peer")
+        for value, want in (("0", "0"), ("1,0", "1,0"), ("all", "all")):
             gpu = self.dry_run_config("deepseek", GPUS=value, **env)["models"][0]["gpu"]
             self.assertEqual(gpu, want, value)
             self.assertIs(type(gpu), str, value)
+        for value in ("0,1", "1,0", "all"):
+            self.assertEqual(
+                self.dry_run_config("deepseek", GPUS=value, **env)["models"][0]["gpu-mode"],
+                "peer", value)
+        self.assertNotIn("gpu-mode", self.dry_run_config("deepseek", GPUS="0", **env)["models"][0])
+        model = self.dry_run_config("deepseek", GPUS="0,1", GPU_MODE="split", **env)["models"][0]
+        self.assertEqual(model["gpu-mode"], "split")
 
     def test_deepseek_basalt_invalid_vision_refuses_before_starting(self):
         ds_dir = self.tmp / "basalt-ds-dir"
@@ -1376,10 +1596,13 @@ class LlmServeStatsTest(unittest.TestCase):
     def test_discovers_every_pid_file_server_in_order(self):
         self.fake_server(9101)
         self.fake_server(9102)
-        self.assertEqual(self.run_stats(), ["--port", "9101", "--port", "9102"])
+        self.assertEqual(self.run_stats(),
+                         ["--port", "9101", "--port", "9102",
+                          "--rediscover", str(self.bin / "llm-serve")])
 
     def test_no_servers_falls_back_to_default_port(self):
-        self.assertEqual(self.run_stats(), ["--port", "8000"])
+        self.assertEqual(self.run_stats(),
+                         ["--port", "8000", "--rediscover", str(self.bin / "llm-serve")])
 
     def test_single_port_flag_skips_discovery(self):
         self.fake_server(9101)
@@ -1395,7 +1618,10 @@ class LlmServeStatsTest(unittest.TestCase):
 
     def test_extra_args_follow_the_ports(self):
         self.fake_server(9101)
-        self.assertEqual(self.run_stats("--once"), ["--port", "9101", "--once"])
+        self.assertEqual(
+            self.run_stats("--once"),
+            ["--port", "9101", "--rediscover", str(self.bin / "llm-serve"), "--once"],
+        )
 
     def test_remote_host_skips_discovery(self):
         self.fake_server(9101)
@@ -1410,7 +1636,8 @@ class LlmServeStatsTest(unittest.TestCase):
         self.fake_server(9102)
         self.assertEqual(
             self.run_stats("--host", "127.0.0.1"),
-            ["--port", "9101", "--port", "9102", "--host", "127.0.0.1"],
+            ["--port", "9101", "--port", "9102",
+             "--rediscover", str(self.bin / "llm-serve"), "--host", "127.0.0.1"],
         )
 
     def test_env_port_skips_discovery(self):
@@ -1420,6 +1647,93 @@ class LlmServeStatsTest(unittest.TestCase):
             self.run_stats(extra_env={"PORT": "9200"}),
             ["--port", "9200"],
         )
+
+    def run_ports(self):
+        # --ports the way run_stats runs --stats: the same env, so the same stub `ss`
+        env = {
+            "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "LOG_DIR": str(self.logs),
+        }
+        out = subprocess.run(
+            [str(self.bin / "llm-serve"), "--ports"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return out.stdout.splitlines()
+
+    def test_ports_prints_every_server_in_order_with_its_pid(self):
+        self.fake_server(9101)
+        self.fake_server(9102)
+        self.assertEqual(self.run_ports(),
+                         [f"9101 {self.procs[0].pid}", f"9102 {self.procs[1].pid}"])
+
+    def test_ports_prints_nothing_and_exits_0_when_no_server_runs(self):
+        self.assertEqual(self.run_ports(), [])
+
+    def stub_ss(self, *specs):
+        # Rewrite the stub `ss` so it reports these (port, pid) pairs, in the
+        # line format of `ss -ltnpH`.
+        script = ["#!/bin/sh"]
+        for port, pid in specs:
+            line = (f'LISTEN 0 256 127.0.0.1:{port} 0.0.0.0:* '
+                    f'users:(("python",pid={pid},fd=3))')
+            script.append(f"printf '%s\\n' '{line}'")
+        (self.stub_bin / "ss").write_text("\n".join(script) + "\n")
+
+    def fake_listener(self, port, argv0, *args):
+        # A process running with argv[0] replaced by argv0 and args following it,
+        # like a real server started under its own name; the stub `ss` claims the
+        # pid listens on port (find_servers only reads its argv, never the socket).
+        sleep = "import time; time.sleep(600)"
+        p = subprocess.Popen(
+            ["bash", "-c", 'exec -a "$0" "$@"', argv0, sys.executable, "-c", sleep, *args]
+        )
+        self.procs.append(p)
+        cmdline = Path(f"/proc/{p.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                argv = []
+            if argv and argv[0] == argv0.encode():
+                break  # exec -a has happened: the argv is final
+            if time.monotonic() > deadline:
+                self.fail(f"fake listener on port {port} never renamed itself")
+            time.sleep(0.05)
+        self.stub_ss((port, p.pid))
+        return p.pid
+
+    def test_ports_ignores_a_pytest_run_under_a_basalt_path(self):
+        # The old substring match took the "basalt" of the venv path of a pytest
+        # run in the Basalt tree for a server on a random port.
+        self.fake_listener(9311, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "pytest", "serve/tests", "-q")
+        self.assertEqual(self.run_ports(), [])
+
+    def test_ports_prints_the_basalt_python_server(self):
+        pid = self.fake_listener(9312, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                                 "-m", "serve.server", "--engine-bin", "/x/bin/basalt")
+        self.assertEqual(self.run_ports(), [f"9312 {pid}"])
+
+    def test_ports_ignores_basalt_mock_engine_servers(self):
+        # Basalt's own test suite starts `python -m serve.server --mock-engine
+        # --port <random>` for a few seconds; it is not one of our servers.
+        self.fake_listener(9315, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "serve.server", "--mock-engine", "--port", "9315")
+        self.assertEqual(self.run_ports(), [])
+
+    def test_ports_prints_llama_server_named_by_argv0(self):
+        pid = self.fake_listener(9313, "llama-server")
+        self.assertEqual(self.run_ports(), [f"9313 {pid}"])
+
+    def test_ports_ignores_a_helper_named_after_basalt(self):
+        self.fake_listener(9314, "/x/bin/basalt-helper")
+        self.assertEqual(self.run_ports(), [])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,23 @@ is_our_cmd() {  # $1 pid -> 0 if its cmdline is one of our server binaries
     *) return 1 ;;
   esac
 }
+is_server_listener() {  # $1 pid -> 0 if its argv is one of our server processes
+  # a substring match took any process under a basalt-named directory (e.g. a
+  # pytest run in the Basalt tree), so compare the NUL-separated argv instead.
+  local arg base prev="" first=1 found=0 mock=0
+  while IFS= read -r -d '' arg; do
+    base="${arg##*/}"
+    [[ "$arg" == "--mock-engine" ]] && mock=1
+    if [[ "$first" == 1 && ( "$base" == "llama-server" || "$base" == "basalt" ) ]]; then
+      found=1
+    fi
+    if [[ "$prev" == "-m" && "$arg" == "serve.server" ]]; then found=1; fi
+    if [[ "$base" == "maya.py" ]]; then found=1; fi
+    prev="$arg"
+    first=0
+  done 2>/dev/null < "/proc/$1/cmdline" || return 1
+  if [[ "$found" == 1 && "$mock" == 0 ]]; then return 0; else return 1; fi
+}
 starttime_of() {  # $1 pid -> start time (field 22 of /proc/<pid>/stat)
   local stat rest
   stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
@@ -130,6 +147,7 @@ main() {
   # ${VAR+set} (no colon): an explicitly set empty value still counts as set,
   # so the profile default below leaves it alone and the validation refuses it.
   GPUS_SET="${GPUS+set}"
+  GPU_MODE_SET="${GPU_MODE+set}"
   CONV_CACHE_MIB_SET="${CONV_CACHE_MIB+set}"
   CONV_CACHE_MIN_TOKENS_SET="${CONV_CACHE_MIN_TOKENS+set}"
   CONV_CACHE_DISK_MIB_SET="${CONV_CACHE_DISK_MIB+set}"
@@ -138,8 +156,8 @@ main() {
   DS_NONCACHE_MIB="${DS_NONCACHE_MIB:-23000}"
   MOE_CPU_SHARE="${MOE_CPU_SHARE:-0.85}"
   MAYA_DIR="${MAYA_DIR:-$HOME/dev/maya-src}"
-  BASALT_DIR="${BASALT_DIR:-$HOME/dev/basalt-builds/basalt-056}"
-  BASALT_DS_DIR="${BASALT_DS_DIR:-$HOME/dev/basalt-builds/basalt-ds41-056}"
+  BASALT_DIR="${BASALT_DIR:-$HOME/dev/basalt-builds/basalt-main}"
+  BASALT_DS_DIR="${BASALT_DS_DIR:-$HOME/dev/basalt-builds/basalt-main}"
   BASALT_DS_PYTHON="${BASALT_DS_PYTHON:-$BASALT_DIR/.venv/bin/python}"
   DAEMON=0
 
@@ -183,7 +201,11 @@ Environment overrides:
                      at the cost of about one expert per layer of GPU cache), cpu, off or a GPU number.
                      deepseek-maya: on / dynamic (default, both mean on) or off. Other profiles ignore it.
   GPUS=LIST          qwen and deepseek: the cards Basalt uses, nvidia-smi numbers, the first is the
-                     main card (default: 0 for qwen, 0,1 for deepseek); 0 = one card; auto = every Blackwell card.
+                     main card (default: 0 for qwen, 0,1 for deepseek); 0 = one card; all = every visible card.
+  GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer, split or pool, needed when GPUS names two or
+                     more cards or is all (default: split for qwen, peer for deepseek); refused when GPUS is a
+                     single card; pool (qwen only): a full copy of the model on each card
+  PARALLEL=N         qwen: batch slots, 1-8 (default 1); above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
                      (default: 16384 for qwen, 2048 for deepseek)
@@ -208,11 +230,12 @@ Environment overrides:
   MOE_CPU_SHARE=F    deepseek-llama share of MoE cache misses computed on CPU from RAM experts instead of uploaded to GPU (default: 0.85)
   DS_NONCACHE_MIB=N  deepseek-llama non-cache VRAM estimate for the cache calc, MiB (default: 23000)
   MAYA_DIR=DIR       Project Maya engine directory (default: ~/dev/maya-src)
-  BASALT_DIR=DIR     Basalt engine directory (default: ~/dev/basalt-builds/basalt-056, Basalt 0.5.6)
-  BASALT_DS_DIR=DIR  Basalt build the deepseek profile runs (default: ~/dev/basalt-builds/basalt-ds41-056: 0.5.6 with
-                     the MXFP4/IQ3_S expert support of upstream PR #481, which BASALT_DIR lacks)
+  BASALT_DIR=DIR     Basalt engine directory (default: ~/dev/basalt-builds/basalt-main): Basalt main
+                     (0.5.7 or later, includes PR #481)
+  BASALT_DS_DIR=DIR  Basalt build the deepseek profile runs (default: ~/dev/basalt-builds/basalt-main):
+                     Basalt main (0.5.7 or later, includes PR #481)
   BASALT_DS_PYTHON=P Python running the BASALT_DS_DIR server (default: $BASALT_DIR/.venv/bin/python;
-                     both default builds' .venv links to ~/dev/basalt-src/.venv, so keep that checkout)
+                     the default build's .venv links to ~/dev/basalt-src/.venv, so keep that checkout)
   DRY_RUN=1          Print the full launch command (plus the generated config for
                      qwen / deepseek / deepseek-maya) and exit (no server, no opencode sync, nothing
                      written to LOG_DIR)
@@ -388,11 +411,7 @@ EOF
     while read -r port pid; do
       [[ "${pid:-}" =~ ^[0-9]+$ ]] || continue
       if [[ " $seen_pids " == *" $pid "* ]]; then continue; fi   # one entry per pid
-      cmd="$(ps -o cmd= -p "$pid" 2>/dev/null || true)"
-      case "$cmd" in
-        *llama-server*|*maya.py*|*basalt*) ;;
-        *) continue ;;
-      esac
+      is_server_listener "$pid" || continue
       pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
       if [[ -n "$pgid" && " $group_pgids " == *" $pgid "* ]]; then continue; fi
       seen_pids="$seen_pids $pid"
@@ -509,6 +528,15 @@ EOF
       do_status "$@"
       return 0
       ;;
+    # internal, used by llm-stats --rediscover: one "<port> <pid>" line per running
+    # server, in find_servers order; nothing when no server runs. Not in the help text.
+    --ports)
+      local -a TARGETS=() PORTS=() CMDS=()
+      local i
+      find_servers
+      for i in "${!TARGETS[@]}"; do echo "${PORTS[$i]} ${TARGETS[$i]}"; done
+      return 0
+      ;;
     --stats|stats)
       # Every running server on one screen, or exactly the --port N(s) given
       # (repeatable). Extra args go to llm-stats. No discovery when --port is
@@ -544,14 +572,17 @@ EOF
           *) REST+=("$1"); shift ;;
         esac
       done
-      local -a TARGETS=() PORTS=() CMDS=()
+      local -a TARGETS=() PORTS=() CMDS=() REDISCOVER_ARGS=()
       if (( ${#PORT_ARGS[@]} == 0 )) && [[ -z "$PORT_SET" ]] && (( ! REMOTE_HOST )); then
         find_servers
         for p in "${PORTS[@]}"; do PORT_ARGS+=(--port "$p"); done
+        # the live view asks this script again every 5 s, so a server that stopped and
+        # another one started in its place show up without restarting the dashboard
+        REDISCOVER_ARGS=(--rediscover "$ENGINES/bin/llm-serve")
       fi
       # no --port and no server found: today's default single-port behaviour
       if (( ${#PORT_ARGS[@]} == 0 )); then PORT_ARGS=(--port "$PORT"); fi
-      exec "$ENGINES/bin/llm-stats" "${PORT_ARGS[@]}" "${REST[@]}"
+      exec "$ENGINES/bin/llm-stats" "${PORT_ARGS[@]}" "${REDISCOVER_ARGS[@]}" "${REST[@]}"
       ;;
   esac
 
@@ -624,8 +655,10 @@ EOF
     fi
     local rc=0
     # LLM_SERVE_INSTANCE= clears any inherited value: card 0 is the base
-    # server, no matter what the caller had set.
-    LLM_SERVE_INSTANCE= GPUS=0 PORT="$PORT" "$0" -d qwen "$@" || rc=$?
+    # server, no matter what the caller had set. Each card runs a single-card
+    # server, so env -u GPU_MODE drops an inherited mode: Basalt 0.5.7 would
+    # refuse a mode on one card, and these configs must never carry a gpu-mode.
+    LLM_SERVE_INSTANCE= GPUS=0 PORT="$PORT" env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
     if (( rc != 0 )); then
       return "$rc"
     fi
@@ -634,10 +667,10 @@ EOF
       # Qwen and deepseek already use separate configs, logs and conversation
       # folders, so the second server needs no LLM_SERVE_INSTANCE here.
       LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 \
-        "$0" -d deepseek "$@" || rc=$?
+        env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
     else
       GPUS=1 PORT="$port2" ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 LLM_SERVE_INSTANCE=gpu1 \
-        "$0" -d qwen "$@" || rc=$?
+        env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
     fi
     if (( rc != 0 )); then
       echo "llm-serve: $PROFILE: the second server (port $port2) did not start; the first is still running on port $PORT (stop it with: llm-serve --stop $PORT)" >&2
@@ -667,13 +700,65 @@ EOF
       *) GPUS="0" ;;
     esac
   fi
+  # PARALLEL defaults to one batch slot; no arithmetic on it before the check.
+  PARALLEL="${PARALLEL:-1}"
   # Only qwen and deepseek read GPUS; check it here like VISION, before the GPU
   # wait and any start, so a bad value fails fast (also under DRY_RUN). Basalt
-  # wants nvidia-smi card numbers, comma-separated (the first is the main card),
-  # or auto.
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$GPUS" =~ ^(auto|[0-9]+(,[0-9]+)*)$ ]]; then
-    echo "llm-serve: GPUS must be auto or card numbers like 0 or 0,1 (got: $GPUS)" >&2
+  # 0.5.7 wants nvidia-smi card numbers, comma-separated (the first is the main
+  # card), or all (every visible card). auto was removed in 0.5.7, so it gets its
+  # own message rather than the generic one.
+  if [[ "$PROFILE" == qwen || "$PROFILE" == deepseek ]]; then
+    if [[ "$GPUS" == auto ]]; then
+      echo "llm-serve: GPUS: auto was removed in Basalt 0.5.7; use card numbers like 0,1 or all (got: auto)" >&2
+      return 1
+    fi
+    if [[ ! "$GPUS" =~ ^(all|[0-9]+(,[0-9]+)*)$ ]]; then
+      echo "llm-serve: GPUS must be all or card numbers like 0 or 0,1 (got: $GPUS)" >&2
+      return 1
+    fi
+  fi
+  # Only qwen reads PARALLEL; check it like GPUS above, before the GPU wait and
+  # any start, so a bad value fails fast (also under DRY_RUN). Basalt accepts
+  # 1 to 8 batch slots.
+  if [[ "$PROFILE" == qwen && ! "$PARALLEL" =~ ^[1-8]$ ]]; then
+    echo "llm-serve: PARALLEL must be a number from 1 to 8 (got: $PARALLEL)" >&2
     return 1
+  fi
+  # GPU_MODE (Basalt 0.5.7+): how a model spanning cards is laid out, peer or
+  # split. Validate it like GPUS, before any start (also under DRY_RUN). An
+  # explicitly set value (even an empty one, refused by the regex below) is
+  # checked; the mode is only meaningful across two or more cards, so a set
+  # GPU_MODE with a single card is refused. The value written next to "gpu"
+  # defaults to split for qwen and peer for deepseek: Basalt 0.5.7 refuses peer
+  # for Flash-Next, whose main card holds every expert.
+  if [[ "$PROFILE" == qwen || "$PROFILE" == deepseek ]]; then
+    if [[ -n "$GPU_MODE_SET" ]]; then
+      if [[ ! "$GPU_MODE" =~ ^(peer|split|pool)$ ]]; then
+        echo "llm-serve: GPU_MODE must be peer, split or pool (got: $GPU_MODE)" >&2
+        return 1
+      fi
+      if [[ "$GPU_MODE" == pool && "$PROFILE" == deepseek ]]; then
+        echo "llm-serve: GPU_MODE=pool is for qwen only" >&2
+        return 1
+      fi
+      if [[ "$GPUS" != *,* && "$GPUS" != all ]]; then
+        echo "llm-serve: GPU_MODE needs GPUS with two or more cards (got GPUS=$GPUS)" >&2
+        return 1
+      fi
+    fi
+    # GPU_MODE is the value written next to "gpu", empty when none is written
+    # (a single card): the config writers add the key only when it is non-empty.
+    if [[ "$GPUS" == *,* || "$GPUS" == all ]]; then
+      if [[ -z "$GPU_MODE_SET" ]]; then
+        if [[ "$PROFILE" == deepseek ]]; then
+          GPU_MODE="peer"
+        else
+          GPU_MODE="split"
+        fi
+      fi
+    else
+      GPU_MODE=""
+    fi
   fi
   # Conversation cache defaults are per-profile; an explicitly set value (even
   # an empty one, refused below) wins for either profile.
@@ -888,8 +973,10 @@ EOF
         --argjson cc_disk_mib "$CONV_CACHE_DISK_MIB" \
         --argjson cc_slots "$CONV_CACHE_SLOTS" \
         --arg gpus "$GPUS" \
+        --arg gpu_mode "$GPU_MODE" \
         '{version: 2,
-          models: [{alias: "deepseek-v4.1-flash", model: $model, gpu: $gpus}],
+          models: [{alias: "deepseek-v4.1-flash", model: $model, gpu: $gpus}
+                   + (if $gpu_mode != "" then {"gpu-mode": $gpu_mode} else {} end)],
           engine: ({"max-context": $ctx, "vram-reserve-mib": $rsv, "answer-room": 0,
                     vision: (if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end)}
                    + (if $spec == 0 then {spec: 0} else {} end)
@@ -966,10 +1053,16 @@ EOF
         --argjson cc_disk_mib "$CONV_CACHE_DISK_MIB" \
         --argjson cc_slots "$CONV_CACHE_SLOTS" \
         --arg gpus "$GPUS" \
+        --arg gpu_mode "$GPU_MODE" \
+        --argjson parallel "$PARALLEL" \
         --arg inst "${LLM_SERVE_INSTANCE:-}" \
         --arg cc_dir "$HOME/.cache/basalt/qwen-${LLM_SERVE_INSTANCE:-}/conversations" \
         '{version: 2,
-          models: [{alias: "qwen3.8-flash-next", model: $model, gpu: $gpus, kv: "fp16"}],
+          models: [({alias: "qwen3.8-flash-next", model: $model, gpu: $gpus}
+                    + (if $gpu_mode != "" then {"gpu-mode": $gpu_mode} else {} end)
+                    + (if $parallel > 1
+                       then {kv: "int8", parallel: $parallel, "slot-full-context": true}
+                       else {kv: "fp16"} end))],
           engine: ({"max-context": $ctx, "vram-reserve-mib": $rsv,
                     "resident-experts": true, "answer-room": 0,
                     vision: (if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end)}

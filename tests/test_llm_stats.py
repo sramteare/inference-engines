@@ -17,7 +17,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "bin" / "llm-stats"
-ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+
+ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}   # setUpModule puts the host stubs first on its PATH
+
+
+def setUpModule():
+    """A PATH dir whose nvidia-smi fails and whose ss lists no listener goes first on PATH while this module's
+    tests run, for the subprocess runs (ENV) and the in-process render() calls (os.environ) alike. Without it
+    every frame ran the host's real nvidia-smi and ss (about 85 ms a frame, most of the suite's time) and the
+    output depended on the GPUs and sockets of the machine running the tests. Tests that need GPU or socket
+    answers put their own stubs in front of this one. The module cleanup restores PATH, so other test modules
+    run in the same process (unittest discover) never see these stubs."""
+    global ENV
+    d = Path(tempfile.mkdtemp(prefix="llm-stats-test-bin-"))
+    for name, body in (("nvidia-smi", "exit 1"), ("ss", "exit 0")):
+        (d / name).write_text(f"#!/bin/sh\n{body}\n")
+        (d / name).chmod(0o755)
+    old_path, old_env = os.environ["PATH"], ENV
+    os.environ["PATH"] = f"{d}{os.pathsep}{old_path}"
+    ENV = {**ENV, "PATH": os.environ["PATH"]}
+    unittest.addModuleCleanup(shutil.rmtree, d, ignore_errors=True)
+    unittest.addModuleCleanup(globals().__setitem__, "ENV", old_env)
+    unittest.addModuleCleanup(os.environ.__setitem__, "PATH", old_path)
+
+
+
+POLL = 0.01   # stub servers' serve_forever poll: shutdown() waits up to one poll, 0.5 s by default, per server
 
 ENGINE = {"model": "deepseek-v4.1-flash", "model_label": "DeepSeek V4.1 · UD-Q2_K_XL",
           "version": "ds4-0.1", "kv": "fp4"}
@@ -151,7 +177,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         server = MayaServer(("127.0.0.1", 0), MayaHandler)
         for k, v in cfg.items():
             setattr(server, k, v)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -162,8 +188,9 @@ class LlmStatsMayaTest(unittest.TestCase):
         self.assertIn("Maya", out.stdout)
         self.assertIn("DeepSeek V4.1", out.stdout)
         line = live_line(out.stdout)
-        for want in ["thinking", "generated 6905/32000 tok", "70.8 tok/s", "(mean  52.2)", "elapsed  136.1 s"]:
+        for want in ["thinking", "6.9k/32k", "70.8 tok/s", "(mean  52.2)", "elapsed  136.1 s"]:
             self.assertIn(want, line)
+        self.assertLessEqual(len(line), 80)
 
     def test_reading_shows_prompt_not_generated(self):
         live = {"state": "reading", "phase": "reading", "prompt_read": 1024, "prompt_total": 3072,
@@ -171,7 +198,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("prompt 1024/3072 tok", line)
+        self.assertIn("1.0k/3.1k", line)
         self.assertNotIn("generated", line)
 
     def test_generating_null_tok_s_omits_rate(self):
@@ -180,7 +207,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 120/500 tok", line)
+        self.assertIn("gen 120/500", line)
         self.assertNotIn("tok/s", line)
 
     def test_reading_prompt_wins_over_generated(self):
@@ -188,7 +215,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("prompt 10/20 tok", line)
+        self.assertIn("10/20", line)
         self.assertNotIn("generated", line)
 
     def test_generating_generated_wins_over_prompt(self):
@@ -196,7 +223,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 5", line)
+        self.assertIn("gen 5", line)
         self.assertNotIn("prompt", line)
 
     def test_non_string_phase_omitted(self):
@@ -204,7 +231,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         out = run_stats(self.serve(live=live))
         self.assertEqual(out.returncode, 0, out.stderr)
         line = live_line(out.stdout)
-        self.assertIn("generated 2000/8000 tok", line)
+        self.assertIn("2.0k/8.0k", line)
         self.assertNotIn("1", line)   # a leaked phase would render str(1) = "1"
 
     def test_empty_state_has_no_live_line(self):
@@ -216,7 +243,7 @@ class LlmStatsMayaTest(unittest.TestCase):
     def test_empty_phase_keeps_columns(self):
         out = run_stats(self.serve(live={"state": "generating", "phase": "", "generated": 5}))
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(live_line(out.stdout), "Live       " + " " * (10 + 2 + 12 + 2 + 12 + 2 + 16 + 2) + "generated 5 tok")
+        self.assertEqual(live_line(out.stdout), "Live       " + " " * (10 + 2 + 12 + 2 + 12 + 2 + 16 + 2) + "gen 5")
 
     def test_live_columns_do_not_move(self):
         lives = [{"state": "generating", "phase": "thinking", "generated": 5, "max_tokens": 32000,
@@ -230,7 +257,7 @@ class LlmStatsMayaTest(unittest.TestCase):
             out = run_stats(self.serve(live=live))
             self.assertEqual(out.returncode, 0, out.stderr)
             line = live_line(out.stdout)
-            cols.add((line.index("elapsed"), line.index("generated")))
+            cols.add((line.index("elapsed"), line.index("gen")))
         self.assertEqual(len(cols), 1, cols)
 
     def test_huge_int_generated_never_renders(self):
@@ -248,7 +275,7 @@ class LlmStatsMayaTest(unittest.TestCase):
             out = run_stats(self.serve(live=live))
             self.assertEqual(out.returncode, 0, f"max_tokens={mx}\n{out.stderr}")
             line = live_line(out.stdout)
-            self.assertIn("generated 10 tok", line)
+            self.assertIn("gen 10", line)
             self.assertNotIn("10/", line)
 
     def test_malformed_metrics_bodies_still_render(self):
@@ -623,7 +650,7 @@ class LlmStatsMayaTest(unittest.TestCase):
         server.prometheus = ""    # counts come from the JSON totals, not the Prometheus mirror
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         return server
 
     @staticmethod
@@ -1061,61 +1088,67 @@ class LlamaCppHandler(StubHandler):
 
 def serve(handler):
     server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
     return server
 
 
 class LlmStatsHeaderTest(unittest.TestCase):
-    # main@475d09b prints exactly these lines for these stubs (byte-identical to this branch)
-    GOLDEN = {"basalt": "Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 8192"
-                          "   basalt 0.4.1, Q4_K_XL, kv fp16",
+    # the exact header and rate lines these stubs produce: a format change must update them on purpose
+    GOLDEN = {"basalt": "Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 8192\n"
+                        "           basalt 0.4.1, Q4_K_XL, kv fp16",
               "llamacpp": "llama.cpp @ http://127.0.0.1:{port}   model: llama-test   ctx: 4096"}
     GOLDEN_RATES = {
-        "basalt": {"Prefill": "Prefill    last        - tok/s   avg   1520.0 tok/s   (3800 tok, 1200 cached)",
-                   "Generate": "Generate   last        - tok/s   avg     60.0 tok/s   (900 tok)"},
+        "basalt": {"Prefill": "Prefill    last        - tok/s   avg/req   1520.0 tok/s   (3800, 1200 cached)",
+                   "Generate": "Generate   last        - tok/s   avg/req     60.0 tok/s   (900 tok)"},
         "llamacpp": {"Prefill": "Prefill    last        - tok/s   avg   2000.0 tok/s   (5000 tok, - cached)",
                      "Generate": "Generate   last        - tok/s   avg     60.0 tok/s   (900 tok)"},
     }
 
-    def assert_header_unchanged(self, handler, golden):
+    def assert_header_golden(self, handler, golden):
         server = serve(handler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
         out = run_stats(port)
         self.assertEqual(out.returncode, 0, out.stderr)
-        head = out.stdout.splitlines()[0]
-        self.assertEqual(head, golden.format(port=port))   # byte-identical header to main
+        lines = out.stdout.splitlines()
+        head = lines[0]
+        if len(lines) > 1 and lines[1].startswith("           "):
+            head += "\n" + lines[1]   # Basalt/Maya engine extras moved to their own 80-column line
+        self.assertEqual(head, golden.format(port=port))
         return out
 
-    def test_basalt_header_unchanged(self):
-        out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
-        self.assertNotIn("Live", out.stdout)
+    def test_basalt_header_golden(self):
+        out = self.assert_header_golden(BasaltHandler, self.GOLDEN["basalt"])
+        self.assertIn("Live       -", out.stdout)   # static layout: the Live line stays, this stub reports no state
 
-    def test_llamacpp_header_unchanged(self):
-        out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
+    def test_llamacpp_header_golden(self):
+        out = self.assert_header_golden(LlamaCppHandler, self.GOLDEN["llamacpp"])
         self.assertIn("llama.cpp", out.stdout)
         self.assertNotIn("Live", out.stdout)
 
-    def test_basalt_rate_lines_unchanged(self):
-        out = self.assert_header_unchanged(BasaltHandler, self.GOLDEN["basalt"])
+    def test_basalt_rate_lines_golden(self):
+        out = self.assert_header_golden(BasaltHandler, self.GOLDEN["basalt"])
         for prefix, golden in self.GOLDEN_RATES["basalt"].items():
             self.assertEqual(rate_line(out.stdout, prefix), golden)
 
-    def test_llamacpp_rate_lines_unchanged(self):
-        out = self.assert_header_unchanged(LlamaCppHandler, self.GOLDEN["llamacpp"])
+    def test_llamacpp_rate_lines_golden(self):
+        out = self.assert_header_golden(LlamaCppHandler, self.GOLDEN["llamacpp"])
         for prefix, golden in self.GOLDEN_RATES["llamacpp"].items():
             self.assertEqual(rate_line(out.stdout, prefix), golden)
 
-    def test_footer_unchanged_for_basalt_and_llamacpp(self):
-        # only Maya's footer changed: the others still claim the avg spans the server's whole uptime
-        for handler in (BasaltHandler, LlamaCppHandler):
+    def test_once_footers_of_basalt_and_llamacpp(self):
+        # Maya's footer names its listed-request window and Basalt's --once one names the per-request avg;
+        # only llama.cpp still claims the avg spans the server's whole uptime
+        want = {BasaltHandler: "last = most recent request, avg/req = per request since start. Ctrl+C to exit.",
+                LlamaCppHandler: "last = most recent request, avg = since server start. Ctrl+C to exit."}
+        for handler, footer in want.items():
             server = serve(handler)
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
             out = run_stats(server.server_address[1])
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertIn("last = most recent request, avg = since server start. Ctrl+C to exit.", out.stdout)
+            self.assertIn(footer, out.stdout)
             self.assertNotIn("Maya lists", out.stdout)
 
 
@@ -1137,7 +1170,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         server.live = live
         if slots is not None:
             server.slots = slots
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         out = run_stats(server.server_address[1])
@@ -1149,7 +1182,7 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertEqual(live_line(out), "Live       thinking     104.7 tok/s  elapsed  129.9 s"
                                          "  generated 10403/64000 tok")
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     104.7 tok/s   avg        - tok/s   (0 tok, +10403 in flight)")
+                         "Generate   now     104.7 tok/s   avg/req        - tok/s   (0 tok)")   # steady total; the count is on the Live line
         self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last        - tok/s"))
 
     def test_reading_live_line_shortens_phase(self):
@@ -1174,17 +1207,19 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
         self.assertTrue(line.endswith("generated 10403/64000 tok"), line)
         self.assertNotIn("reading", line)
         self.assertNotIn("elapsed", line)
-        self.assertIn("+10403 in flight", rate_line(out, "Generate"))
+        self.assertTrue(rate_line(out, "Generate").endswith("(0 tok)"), out)   # the total keeps its form
 
     def test_reading_prefill_counts_cache_until_basalt_reports_it(self):
         out = self.run_live(self.READ, [self.READ_ROW])   # reused None: prefill_done includes the cached prefix
-        self.assertEqual(rate_line(out, "Prefill"), "Prefill    now    1800.5 tok/s   avg        - tok/s"
-                                                    "   (0 tok, 0 cached, 8192/23499 read incl. cached)")
+        # the totals stay put while a prompt is read: the read progress is on the Live line and the slot row
+        self.assertEqual(rate_line(out, "Prefill"), "Prefill    now    1800.5 tok/s   avg/req        - tok/s"
+                                                    "   (0 tok, 0 cached)")
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last        - tok/s"))
 
     def test_reading_known_reuse_counts_only_fresh_tokens(self):
         out = self.run_live(self.READ, [{**self.READ_ROW, "prefill_done": 9000, "reused": 8000}])
-        self.assertIn("+1000/15499 in flight", rate_line(out, "Prefill"))
+        self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    now"), out)
+        self.assertTrue(rate_line(out, "Prefill").endswith("(0 tok, 0 cached)"), out)   # the totals stay put while a prompt is read
 
     def test_reading_before_progress_hides_stale_rate(self):
         for done in (None, 0):   # the batched engine still holds the previous request's prefill rate
@@ -1192,36 +1227,99 @@ class LlmStatsBasaltLiveTest(unittest.TestCase):
             self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "), (done, out))
             self.assertTrue(live_line(out).endswith("prompt 23499 tok" if done is None else "prompt 0/23499 tok"), out)
 
+    def test_prefill_now_survives_a_second_decoding_slot(self):
+        # card pool: a slot reads its prompt while another decodes, and Basalt then names the live state
+        # "generating": len(busy) == 2 and `row` is {}, yet the newest request's own progress and the
+        # live rate that belongs to it must still show, and the decoding slot keeps its Generate "now"
+        live = {"state": "generating", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": 180.0, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.GEN_ROW, "id": 0},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None}]
+        out = self.run_live(live, rows)
+        pre = rate_line(out, "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), pre)
+        self.assertIn("7800.0 tok/s", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
+        self.assertTrue(rate_line(out, "Generate").startswith("Generate   now"), out)
+
+    def test_prefill_now_while_no_slot_decodes(self):
+        # the honest "reading" live state: nothing decodes, so every busy row reads its prompt
+        live = {"state": "reading", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": None, "prefill_tok_s_mean": 7800.0, "slots": {"active": 1}, "queued": 0}
+        rows = [{**self.READ_ROW, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None},
+                {"id": 1, "n_ctx": 524288, "is_processing": False, "ctx_used": 0}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), pre)
+        self.assertIn("7800.0 tok/s", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
+
+    def test_prefill_now_needs_the_live_block_of_the_reading_request(self):
+        # the live block (and its rate) is the newest request's: prompt_tokens 9999 is not the reading
+        # slot's 50000, so that rate belongs to no running slot and the Prefill line stays on "last"
+        live = {"state": "generating", "phase": "reading the prompt", "prompt_tokens": 9999, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": 180.0, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.GEN_ROW, "id": 0},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 20000, "reused": None}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")
+        self.assertTrue(pre.startswith("Prefill    last "), pre)
+        self.assertNotIn("now", pre)
+
+    def test_two_reading_slots_show_no_live_prefill_rate(self):
+        live = {"state": "reading", "phase": "reading the prompt", "prompt_tokens": 50000, "generated": 0,
+                "elapsed_s": 2.6, "tok_s": None, "prefill_tok_s_mean": 7800.0, "slots": {"active": 2}, "queued": 0}
+        rows = [{**self.READ_ROW, "prompt_tokens": 50000, "prefill_done": 20000},
+                {**self.READ_ROW, "id": 1, "prompt_tokens": 50000, "prefill_done": 5000}]
+        pre = rate_line(self.run_live(live, rows), "Prefill")   # two reads: the rate has no single owner
+        self.assertTrue(pre.startswith("Prefill    last "), pre)
+        self.assertNotIn("now", pre)
+
     def test_several_busy_slots_show_only_totals(self):
         live = {**self.GEN, "tok_s": 210.0, "generated": 0, "phase": "reading the prompt", "elapsed_s": 0.5}
         rows = [{**self.GEN_ROW, "generated": 5000}, {**self.READ_ROW, "id": 1, "generated": 0},
                 {"id": 2, "is_processing": False}]
         out = self.run_live(live, rows)
         line = live_line(out)
-        self.assertTrue(line.endswith("2 requests, generated 5000 tok"), line)
+        self.assertTrue(line.endswith("2 req, 5.0k tok"), line)
         self.assertNotIn("reading", line)
         self.assertNotIn("elapsed", line)
         self.assertIn("210.0 tok/s", line)
         self.assertEqual(rate_line(out, "Generate"),
-                         "Generate   now     210.0 tok/s   avg        - tok/s   (0 tok, +5000 in flight)")
-        self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "))
+                         "Generate   now     210.0 tok/s   avg/req        - tok/s   (0 tok)")   # steady total; the count is on the Live line
+        # the live block belongs to the reading slot (its prompt 23499), so its rate owns the Prefill line
+        pre = rate_line(out, "Prefill")
+        self.assertTrue(pre.startswith("Prefill    now"), (pre, out))
+        self.assertIn("1797.9 tok/s", pre)
+        self.assertTrue(pre.endswith("(0 tok, 0 cached)"), pre)   # totals, not the read progress
 
     def test_one_busy_of_several_slots_uses_its_row(self):
         out = self.run_live(self.GEN, [{"id": 0, "is_processing": False}, {**self.GEN_ROW, "id": 1}])
         self.assertTrue(live_line(out).endswith("generated 10403/64000 tok"))
 
     def test_bad_values_fall_back(self):
-        for live in [{**self.GEN, "tok_s": "fast", "generated": True, "elapsed_s": None},
-                     {**self.GEN, "tok_s": -1.0}, {**self.READ, "prefill_tok_s_mean": 0}, "broken", []]:
+        # the live block names prompt 9999, not the reading row's 23499: its rate stays unowned, as the
+        # bad tok_s and prefill rate must too, so both lines fall back to "last"
+        for live in [{**self.GEN, "prompt_tokens": 9999, "tok_s": "fast", "generated": True, "elapsed_s": None},
+                     {**self.GEN, "prompt_tokens": 9999, "tok_s": -1.0},
+                     {**self.READ, "prefill_tok_s_mean": 0}, "broken", []]:
             out = self.run_live(live, [self.READ_ROW])
             self.assertTrue(rate_line(out, "Prefill").startswith("Prefill    last "), (live, out))
             self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "), (live, out))
             self.assertNotIn("in flight", out)
 
-    def test_idle_has_no_live_line(self):
+    def test_idle_shows_the_static_idle_live_line(self):
         out = self.run_live({"state": "idle", "tok_s": None})
-        self.assertNotIn("Live", out)
+        self.assertEqual(live_line(out), "Live       idle")   # static layout: the line never comes and goes
         self.assertTrue(rate_line(out, "Generate").startswith("Generate   last "))
+
+    def test_other_static_states_are_named_or_dashed(self):
+        for state in ("loading", "unloaded", "asleep"):   # states with nothing live to show get their name
+            self.assertEqual(live_line(self.run_live({"state": state})), f"Live       {state}")
+        for live in ({}, {"state": ""}, {"state": "thinking"}, "broken", []):   # unknown or missing: a dash
+            self.assertEqual(live_line(self.run_live(live)), "Live       -")
+
+    def test_reading_without_any_progress_still_shows_the_state(self):
+        out = self.run_live({"state": "reading"}, [{**self.READ_ROW, "prefill_done": None}])
+        self.assertEqual(live_line(out), "Live       reading")   # no phase, elapsed or progress: state only
 
 
 def slot_line(stdout):
@@ -1306,6 +1404,774 @@ cat "__SS__"
 """
 
 
+class TotalBasaltServer(HTTPServer):
+    slots = []           # the /slots list the test mutates between frames
+    live = {}            # the /metrics live block the test mutates between frames
+    requests = []        # the /metrics finished-request records the test mutates between frames
+
+
+class TotalBasaltHandler(StubHandler):
+    # a Basalt stub whose /slots rows, /metrics live block and finished-request records the test controls
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 524288}}]},
+            "/metrics": {"engine": BASALT_ENGINE, "live": self.server.live,
+                         "requests": self.server.requests,
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class FlipBasaltHandler(TotalBasaltHandler):
+    # the same stub after its server was swapped for llama.cpp: /health no longer names the service and
+    # /metrics answers Prometheus text like llama-server's
+    def do_GET(self):
+        if self.server.llama:
+            self.respond({"/health": {"status": "ok"}, "/metrics": PROMETHEUS})
+            return
+        super().do_GET()
+
+
+class TotalClock:
+    """A fake time module for the dashboard: the test advances t and wall itself, so frame intervals are exact."""
+    def __init__(self, t=1000.0, wall=1000.0):
+        self.t, self.wall = t, wall
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return self.wall
+
+
+class LlmStatsBasaltTotalTest(unittest.TestCase):
+    """Basalt's all-slot Prefill/Generate totals: finished requests are measured from the exact windows Basalt
+    lists on /metrics, and running rows only supply the provisional share until that record arrives."""
+    GEN = {"state": "generating", "slots": {"active": 2}, "queued": 0}
+    LIVE_FOOTER = "all slots; last = newest done, avg = since this view started. Ctrl+C to exit."
+    ONCE_FOOTER = "last = most recent request, avg/req = per request since start. Ctrl+C to exit."
+
+    def serve(self):
+        server = TotalBasaltServer(("127.0.0.1", 0), TotalBasaltHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def load(self, args=None):
+        """The module in-process against the stub, --engine basalt (or the test's args, with "{port}" for the
+        stub's port), live view, on the test's own clock."""
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        self.server = self.serve()
+        loader = SourceFileLoader("llm_stats_basalt_total", str(SCRIPT))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("llm_stats_basalt_total", loader))
+        loader.exec_module(mod)
+        mod.configure(mod.p.parse_args([a.replace("{port}", str(self.server.server_address[1])) for a in
+                                        (args or ["--engine", "basalt", "--host", "127.0.0.1", "--port", "{port}"])]))
+        mod.ONCE = False
+        self.clock = TotalClock()
+        mod.time = self.clock   # render()'s and total_sample()'s clock: the test says when a frame happens
+        return mod
+
+    def frame(self, mod, slots, live, records=None, advance=1.0):
+        """One frame: the test mutates the stub's rows, live block and finished records, moves the clock on by
+        advance seconds, and renders."""
+        self.server.slots = slots
+        self.server.live = live
+        self.server.requests = records if records is not None else []
+        self.clock.t += advance
+        self.clock.wall += advance
+        return mod.render()
+
+    @staticmethod
+    def dec(sid, started, generated):
+        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "decoding",
+                "started": started, "generated": generated}
+
+    def dcf(self, sid, started, generated, ttft):
+        # a decoding row that knows its first token: its Generate window opens at started + ttft
+        return {**self.dec(sid, started, generated), "ttft_s": ttft}
+
+    @staticmethod
+    def pre(sid, started, done, reused=None):
+        return {"id": sid, "n_ctx": 524288, "is_processing": True, "state": "prefill",
+                "started": started, "prefill_done": done, "reused": reused, "generated": 0}
+
+    @staticmethod
+    def rec(slot, time, ttft, duration, output, ms=None, prompt=0, reused=0):
+        """A Basalt /metrics finished-request record: decode [time + ttft, time + duration], and its read
+        window only when prompt_ms is numeric."""
+        r = {"slot": slot, "time": time, "ttft_s": ttft, "duration_s": duration,
+             "output_tokens": output}
+        if ms is not None:
+            r["prompt_ms"] = ms
+            r["prompt_tokens"] = prompt
+            r["reused"] = reused
+        return r
+
+    def test_a_finished_record_counts_only_its_view_window(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        out = self.frame(mod, [], {**self.GEN, "tok_s": 250.0}, advance=1.8,
+                         records=[self.rec(0, t0, 0.0, 1.8, 450)])
+        self.assertEqual(mod.TOT["gen_tok"], 450)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.8, delta=1e-6)
+        self.assertEqual(mod.TOT["gen_show"], 450)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+    def test_b_running_request_is_provisional_then_the_record_replaces_it(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        row = self.dcf(0, t0, 250, 0.0)
+        out = self.frame(mod, [row], {**self.GEN, "tok_s": 250.0})
+        self.assertEqual(mod.TOT["gen_tok"], 0)   # still provisional: no finished record has arrived
+        self.assertEqual(mod.TOT["gen_show"], 250)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+        out = self.frame(mod, [], {**self.GEN, "tok_s": 250.0}, advance=0.8,
+                         records=[self.rec(0, t0, 0.0, 1.8, 450)])
+        self.assertEqual(mod.TOT["gen_tok"], 450)   # the record replaces the provisional row exactly
+        self.assertEqual(mod.TOT["gen_show"], 450)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.8, delta=1e-6)
+        self.assertIn("avg    250.0 tok/s", rate_line(out, "Generate"))
+
+    def test_c_request_decoding_before_the_view_counts_only_its_after_view_tokens(self):
+        mod = self.load()
+        self.frame(mod, [self.dcf(0, self.clock.wall - 1.0, 100, 1.0)], self.GEN)   # t0, plus a base of 100
+        t0 = self.clock.wall
+        out = self.frame(mod, [], self.GEN, advance=5.0,
+                         records=[self.rec(0, t0 - 2.0, 1.0, 7.0, 600)])
+        self.assertAlmostEqual(mod.TOT["gen_tok"], 500.0)   # 600 output, 100 decoded before t0
+        self.assertAlmostEqual(mod.TOT["gen_s"], 5.0, delta=1e-9)
+        self.assertAlmostEqual(mod.TOT["gen_show"], 500.0)
+        self.assertIn("avg    100.0 tok/s", rate_line(out, "Generate"))
+
+    def test_d_two_overlapping_decode_windows_are_measured_as_one_union(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(1, t0 + 1.0, 0.0, 2.0, 600), self.rec(0, t0, 0.0, 2.0, 400)]
+        out = self.frame(mod, [], self.GEN, advance=3.0, records=recs)
+        self.assertEqual(mod.TOT["gen_tok"], 1000)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 3.0, delta=1e-9)   # [t0, t0+2] union [t0+1, t0+3]
+        self.assertIn("avg    333.3 tok/s", rate_line(out, "Generate"))
+
+    def test_e_two_overlapping_read_windows_are_measured_as_one_union(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(1, t0, 3.0, 3.0, 0, ms=1500.0, prompt=8000, reused=4000),
+                self.rec(0, t0, 2.0, 2.0, 0, ms=2000.0, prompt=10000, reused=0)]
+        out = self.frame(mod, [], self.GEN, advance=3.0, records=recs)
+        self.assertEqual(mod.TOT["pre_tok"], 14000)   # 10000 + (8000 - 4000): the cache is never "read"
+        self.assertAlmostEqual(mod.TOT["pre_s"], 3.0, delta=1e-9)   # [t0, t0+2] union [t0+1.5, t0+3]
+        self.assertIn("avg   4666.7 tok/s", rate_line(out, "Prefill"))
+
+    def test_f_read_window_straddling_the_view_prorates_its_tokens(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        out = self.frame(mod, [], self.GEN,
+                         records=[self.rec(0, t0 - 9.9, 10.0, 10.0, 0,
+                                           ms=10000.0, prompt=100000, reused=0)])
+        self.assertAlmostEqual(mod.TOT["pre_tok"], 1000.0, delta=1e-3)   # the visible 0.1 s of a 10 s read
+        self.assertAlmostEqual(mod.TOT["pre_s"], 0.1, delta=1e-3)
+        self.assertAlmostEqual(mod.TOT["pre_show"], 1000.0, delta=1e-3)
+        self.assertIn("avg  10000.0 tok/s", rate_line(out, "Prefill"))
+
+    def test_g_finished_requests_are_counted_once_and_old_records_ignored(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(0, t0, 0.0, 1.0, 100), self.rec(1, t0 - 2.0, 0.0, 0.5, 999)]
+        self.frame(mod, [], self.GEN, advance=2.0, records=recs)
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # the old record ended before t0: ignored
+        self.frame(mod, [], self.GEN, records=recs)   # the same list again: counted at most once
+        self.assertEqual(mod.TOT["gen_tok"], 100)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+
+    def test_h_repeated_finished_records_keep_the_state_bounded(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        for _ in range(200):
+            rec = self.rec(0, self.clock.wall, 0.0, 1.0, 250)
+            self.frame(mod, [], self.GEN, records=[rec])
+        self.assertLessEqual(len(mod.TOT["done"]), 12)   # only the current request list can be remembered
+        self.assertEqual(mod.TOT["base"], {})   # no running rows: no baselines survive
+        self.assertLessEqual(len(mod.TOT["gen_iv"]), 3)   # windows are merged or folded, never kept per frame
+
+    def test_i_invalid_records_and_rows_are_skipped(self):
+        mod = self.load()
+        bad_row = self.dcf(0, self.clock.wall, 50, 1.0)
+        bad_row["id"] = [0]   # a row whose slot id is not an integer cannot have a request key
+        bad_rec = self.rec("0", self.clock.wall, 0.0, 1.0, 100)   # a record whose slot is not an int
+        self.frame(mod, [bad_row], self.GEN, records=[bad_rec])
+        self.assertEqual(mod.TOT["gen_tok"], 0)
+        self.assertEqual(mod.TOT["gen_show"], 0)
+        self.assertEqual(mod.TOT["done"], set())
+        self.assertEqual(mod.TOT["base"], {})
+
+    def test_unreachable_server_resets_the_measured_totals(self):
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, advance=2.0, records=[self.rec(0, t0, 0.0, 1.0, 300)])
+        self.assertEqual(mod.TOT["gen_tok"], 300)
+        self.server.shutdown()
+        self.server.server_close()   # even with an explicit --engine/--port, an unreachable server resets
+        out = mod.render()
+        self.assertIn("Cannot reach", out)
+        self.assertEqual(mod.TOT["gen_tok"], 0)
+        self.assertIsNone(mod.TOT["t0"])
+
+    def test_engine_change_resets_the_measured_totals(self):
+        # --engine auto: the 5 s re-detect notices the swapped server, and the old engine's totals start over
+        mod = self.load(["--engine", "auto", "--host", "127.0.0.1", "--port", "{port}"])
+        self.server.RequestHandlerClass = FlipBasaltHandler
+        self.server.llama = False
+        self.frame(mod, [], self.GEN)   # the first frame: detect() finds basalt, the 5 s re-detect starts
+        w = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(0, w, 0.0, 1.0, 100)])
+        self.frame(mod, [], self.GEN, records=[self.rec(0, w + 1.0, 0.0, 1.0, 200)])
+        self.assertEqual(mod.TOT["gen_tok"], 300)
+        self.server.llama = True   # the server is swapped for a llama.cpp one
+        self.frame(mod, [], self.GEN, advance=5.0)   # the re-detect notices it
+        self.assertEqual(mod.ENGINE, "llamacpp")
+        self.assertEqual(mod.TOT["gen_tok"], 0)   # the new engine's totals start over
+        self.assertIsNone(mod.TOT["t0"])
+
+    def test_fold_bound_survives_the_frame_a_row_vanishes_in(self):
+        # R2's record is listed while R1 still decodes; R1 finishes between one frame's /metrics and /slots
+        # reads (so it is in neither list for that frame) and its record only arrives on the next frame
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        r2 = self.rec(1, t0 + 1.0, 0.0, 3.0, 600)   # decode [1002, 1005], counted while R1 is running
+        self.frame(mod, [self.dcf(0, t0, 100, 0.0)], self.GEN, records=[r2])   # R1 decoding since t0
+        self.frame(mod, [], self.GEN, records=[r2])   # R1 missing: it finished between the two reads
+        self.frame(mod, [], self.GEN, records=[r2, self.rec(0, t0, 0.0, 8.9, 890)])   # its record lands
+        self.assertAlmostEqual(mod.TOT["gen_s"], 8.9, delta=1e-6)   # [1001, 1009.9] union [1002, 1005]
+
+    def test_read_fold_bound_uses_the_rows_started_not_its_estimate(self):
+        # A's counted read [1000, 1002] must not fold away because B's row estimates its read start with
+        # its estimated prompt_ms; B finishes between two frames' reads, and its record's exact read is
+        # [1001.5, 1005]: the union stays [1000, 1005] = 5.0 s
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = the clock's start
+        t0 = self.clock.wall
+        a = self.rec(0, t0, 2.0, 3.0, 300, ms=2000.0, prompt=2000)   # counted read [1000, 1002]
+        self.frame(mod, [], self.GEN, records=[a])
+        b = {**self.dcf(1, t0 + 1.0, 100, 4.0), "prompt_ms": 1000.0, "prompt_tokens": 1000, "reused": 0}
+        self.frame(mod, [b], self.GEN, advance=4.0, records=[a])   # its estimated read would start at 1004
+        self.frame(mod, [], self.GEN, records=[a])   # B missing: it finished between the two reads
+        self.frame(mod, [], self.GEN, records=[a, self.rec(1, t0 + 1.0, 4.0, 5.0, 500, ms=3500.0,
+                                                           prompt=1000)])   # exact read [1001.5, 1005]
+        self.assertAlmostEqual(mod.TOT["pre_s"], 5.0, delta=1e-9)   # [1000, 1002] union [1001.5, 1005]
+
+    def test_decode_end_clamps_to_the_first_token(self):
+        # rounding (ttft to 0.01, duration to 0.1) can put a record's end before its first token: the
+        # decode window clamps to zero length, so gen_s never dips below the seconds counted so far
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(0, t0, 1.24, 1.2, 100)])
+        self.assertEqual(mod.TOT["gen_s"], 0.0)
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # end == first: the full output is prorated to itself
+        self.assertEqual(mod.TOT["gen_show"], 100)
+
+    def test_baseline_survives_one_frame_without_the_row(self):
+        # a pre-t0 request's baseline keys on its (id, started): a row missing for a single frame must not
+        # drop it, or the request's whole generated count is re-baselined and gen_show falls to 0 on return
+        mod = self.load()
+        started = self.clock.wall - 2.0   # its first token two seconds later lands before t0: baseline mode
+        self.frame(mod, [self.dcf(0, started, 100, 1.0)], self.GEN)   # t0, plus a baseline of 100
+        self.frame(mod, [], self.GEN)   # the row is missing for one frame
+        self.frame(mod, [self.dcf(0, started, 300, 1.0)], self.GEN)   # back, 200 tokens later
+        self.assertAlmostEqual(mod.TOT["gen_show"], 200.0)   # 300 - 100: the baseline survived the gap
+
+    def test_a_frame_without_a_requests_list_keeps_done(self):
+        # a /metrics body whose requests is null: the records step is skipped and done must survive it, or
+        # the next frame's newest-12 list recounts every record it still holds
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        recs = [self.rec(0, t0, 0.0, 1.0, 100)]
+        self.frame(mod, [], self.GEN, records=recs)   # counted once
+        self.server.slots, self.server.live, self.server.requests = [], self.GEN, None
+        self.clock.t += 1.0
+        self.clock.wall += 1.0
+        mod.render()   # a frame with no requests list at all
+        self.frame(mod, [], self.GEN, records=recs)   # the same record listed again
+        self.assertEqual(mod.TOT["done"], {(0, t0)})
+        self.assertEqual(mod.TOT["gen_tok"], 100)   # still counted exactly once
+        self.assertAlmostEqual(mod.TOT["gen_s"], 1.0, delta=1e-6)
+
+    def test_a_record_without_a_slot_is_still_counted(self):
+        # _slot_of can return None: the record keys on ("-", time), which no row can match, and its row
+        # left /slots at the same instant the record appeared, so there is no double count either way
+        mod = self.load()
+        self.frame(mod, [], self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        self.frame(mod, [], self.GEN, records=[self.rec(None, t0, 0.0, 2.0, 200)])
+        self.assertEqual(mod.TOT["done"], {("-", t0)})
+        self.assertEqual(mod.TOT["gen_tok"], 200)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 2.0, delta=1e-6)
+        # a bool slot is not a slot: such a record is still skipped whole
+        self.frame(mod, [], self.GEN, records=[self.rec(True, t0 + 1.0, 0.0, 1.0, 500)])
+        self.assertEqual(mod.TOT["gen_tok"], 200)
+
+    def test_windows_fold_every_frame_so_the_lists_stay_bounded(self):
+        # the fold bound is this frame's own minimum: folding the previous frame's bound into it could only
+        # ever pull it down until nothing folded again. A 0.5 s request finishes every 3 s for 300 s, the
+        # windows never merge, and a bound that stops moving would leave gen_iv holding all 100 of them
+        mod = self.load()
+        idle = [{"id": 0, "n_ctx": 524288, "is_processing": False}]   # a read that works: the wall may lift
+        self.frame(mod, idle, self.GEN)   # the first frame only sets t0
+        t0 = self.clock.wall
+        for f in range(1, 301):
+            recs = [self.rec(0, t0 + f - 0.5, 0.0, 0.5, 10)] if f % 3 == 0 else None
+            self.frame(mod, idle, self.GEN, records=recs)
+        self.assertLessEqual(len(mod.TOT["gen_iv"]), 3)
+        self.assertEqual(mod.TOT["gen_tok"], 1000)
+        self.assertAlmostEqual(mod.TOT["gen_s"], 50.0, delta=0.01)   # 100 disjoint windows of 0.5 s
+
+    def test_a_row_missing_for_three_frames_still_holds_the_fold_bound(self):
+        # slot 0 decodes 1006..1300 at 40 tok/s while slot 1 runs 2 s on / 2 s off: slot 0's started must
+        # hold the fold bound through the frames whose /slots answered empty (a failed read looks the same)
+        # or slot 0's record at 1300 overlaps slot 1's already folded seconds (gen_s 340 and avg 51.1)
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = 1000
+        for t in range(1001, 1301):
+            m = t - 1006
+            slots = []
+            if not 1100 <= t <= 1102 and 0 <= m <= 293:   # slot 0 decodes the whole way, 40 tok/s
+                slots = [self.dcf(0, 1006.0, 40 * m, 0.0)]
+                if m % 4 < 2 and m - m % 4 <= 276:   # slot 1: 2 s on, 2 s off, 70 runs to 1284
+                    slots.append(self.dcf(1, 1006.0 + m - m % 4, 40 * (m % 4), 0.0))
+            recs = []
+            if 2 <= m <= 278 and m % 4 == 2:   # a finished slot-1 run: its exact record
+                recs.append(self.rec(1, 1006.0 + m - 2, 0.0, 2.0, 80))
+            if m == 294:   # slot 0's own record lands at 1300
+                recs.append(self.rec(0, 1006.0, 0.0, 294.0, 11760))
+            out = self.frame(mod, slots, self.GEN, records=recs)
+            if t == 1101:   # /slots empty: the open row holds its started and nothing folded away yet
+                self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+                self.assertEqual(mod.TOT.get("gen_s_done", 0.0), 0.0)
+        self.assertEqual(mod.TOT.get("gen_tok"), 17360)
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 294.0, delta=0.1)
+        self.assertAlmostEqual(mod.TOT.get("gen_show", 0.0) / mod.TOT.get("gen_s", 1.0), 59.05, delta=0.05)
+        self.assertAlmostEqual(avg_tok_s(rate_line(out, "Generate")), 59.0, delta=0.05)
+
+    def test_an_open_key_unseen_for_600_s_stops_holding_the_fold_bound(self):
+        # a row that vanishes without a record holds the fold bound (frames that miss it must not let later
+        # windows fold past its start) but not forever: after 600 s without a sighting the key leaves open,
+        # the bound is free to rise again and the recorded window folds out of the list unchanged
+        mod = self.load()
+        self.frame(mod, [], self.GEN, advance=0.0)   # the first frame only sets t0 = 1000
+        self.frame(mod, [self.dcf(0, 1006.0, 0, 0.0)], self.GEN, advance=6.0)   # slot 0 seen from 1006
+        for t in range(1007, 1011):   # ... and 1007..1010, then its row is gone and never brings a record
+            self.frame(mod, [self.dcf(0, 1006.0, 40 * (t - 1006), 0.0)], self.GEN)
+        self.frame(mod, [], self.GEN, advance=3.0,   # t = 1013: another slot's finished window [1011, 1013]
+                 records=[self.rec(1, 1011.0, 0.0, 2.0, 80)])
+        self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.assertEqual(mod.TOT.get("gen_s_done", 0.0), 0.0)   # the open key holds the bound at 1006
+        idle = [{"id": 2, "n_ctx": 524288, "is_processing": False}]   # working reads: the wall may lift
+        for _ in range(5):   # 503 s without a sighting at 1513: still open, still holding the bound
+            self.frame(mod, idle, self.GEN, advance=100.0)
+            self.assertIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.frame(mod, idle, self.GEN, advance=100.0)   # t = 1613: unseen for 603 s: the key leaves open
+        self.assertNotIn((0, 1006.0), mod.TOT.get("open", {}))
+        self.frame(mod, idle, self.GEN, advance=100.0)   # a frame later the bound rises and the window folds
+        self.assertAlmostEqual(mod.TOT.get("gen_s_done", 0.0), 2.0, delta=1e-9)
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 2.0, delta=1e-9)   # the union itself never moved
+
+    def test_first_frame_dashes_both_avgs_and_shows_the_live_footer(self):
+        mod = self.load()
+        w = self.clock.wall
+        out = self.frame(mod, [self.dec(0, w, 10), self.pre(1, w, 500)], {**self.GEN, "tok_s": 12.0})
+        for prefix in ("Prefill", "Generate"):
+            self.assertIn("avg        - tok/s", rate_line(out, prefix))   # nothing measured yet
+        self.assertEqual(out.splitlines()[-1], self.LIVE_FOOTER)
+
+    def test_once_labels_avg_per_request_and_shows_its_footer(self):
+        server = self.serve()
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": False}]
+        out = run_stats(server.server_address[1])   # a single frame can measure nothing
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for prefix in ("Prefill", "Generate"):
+            self.assertIn("avg/req", rate_line(out.stdout, prefix))
+        self.assertEqual(out.stdout.splitlines()[-1], self.ONCE_FOOTER)
+
+    def test_idle_and_busy_runs_have_the_same_line_count(self):
+        server = self.serve()
+        port = server.server_address[1]
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": False}]
+        idle = run_stats(port)   # --once: no live view, but the static Live and Draft lines stay
+        self.assertEqual(idle.returncode, 0, idle.stderr)
+        self.assertIn("Live       -", idle.stdout)   # no live block state on this stub: the dash
+        self.assertIn("Draft (last req) accepted -/-", idle.stdout)
+        server.live = {"state": "generating", "phase": "writing", "tok_s": 40.0,
+                       "elapsed_s": 1.0, "generated": 40, "max_tokens": 512}
+        server.slots = [{"id": 0, "n_ctx": 524288, "is_processing": True, "state": "decoding",
+                         "started": 1700000000.0, "generated": 40, "max_tokens": 512,
+                         "drafts_offered": 8, "drafts_accepted": 6}]
+        busy = run_stats(port)
+        self.assertEqual(busy.returncode, 0, busy.stderr)
+        self.assertIn("Draft (last req) accepted 6/8", busy.stdout)
+        self.assertNotIn("Live       idle", busy.stdout)
+        self.assertEqual(len(idle.stdout.splitlines()), len(busy.stdout.splitlines()),
+                         f"idle:\n{idle.stdout}\nbusy:\n{busy.stdout}")
+
+    def test_llamacpp_once_has_no_avg_per_request_and_its_old_footer(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("avg/req", out.stdout)
+        self.assertEqual(out.stdout.splitlines()[-1],
+                         "last = most recent request, avg = since server start. Ctrl+C to exit.")
+
+    def test_slots_outage_of_four_frames_holds_the_fold_bound(self):
+        # /slots fails for four frames: the request that starts at 1100.2 is in no read until the outage
+        # ends, so only the wall of the last read that worked may hold the fold bound: R0's window must
+        # not fold at the stale outage walls below its end of 1101.5 while R1's later window overlaps it
+        for outage in (None, []):   # a null /slots body, and a read that lost every one of its rows
+            mod = self.load()
+            self.clock.wall = self.clock.t = 1089.0   # 1 s frames from 1090 on the test's own clock
+            idle0 = {"id": 0, "n_ctx": 524288, "is_processing": False}
+            idle1 = {"id": 1, "n_ctx": 524288, "is_processing": False}
+            r0 = self.rec(0, 1095.0, 0.0, 6.5, 650)   # decode [1095, 1101.5], listed from frame 1102 on
+            r1 = self.rec(1, 1100.2, 0.0, 19.8, 1980)   # decode [1100.2, 1120], listed from frame 1121
+            for t in range(1090, 1122):
+                recs = ([r0] if t >= 1102 else []) + ([r1] if t >= 1121 else [])
+                if 1101 <= t <= 1104:
+                    slots = outage   # the outage frames: no slot of either kind is readable
+                elif 1095 <= t <= 1100:
+                    slots = [self.dcf(0, 1095.0, 100.0 * (t - 1095.0), 0.0), idle1]
+                elif 1105 <= t <= 1120:
+                    slots = [idle0, self.dcf(1, 1100.2, 100.0 * (t - 1100.2), 0.0)]
+                else:
+                    slots = [idle0, idle1]
+                self.frame(mod, slots, self.GEN, records=recs)
+            self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 25.0, places=6)   # the union [1095, 1120]
+            self.assertAlmostEqual(mod.TOT.get("gen_show", 0.0), 2630.0, places=6)
+
+    def test_slots_outage_of_ten_minutes_keeps_open_rows(self):
+        # /slots returns nothing from 1100 on: the request decoding when the outage began must keep holding
+        # its started in the fold bound for as long as the read fails, or the bound rises past its window,
+        # the closed slot 1 windows folded into the scalar are counted again when its record lands at 1907
+        # and the total ends up above the true union of the decode windows
+        mod = self.load()
+        self.clock.wall = self.clock.t = 999.0   # 1 s frames from 1000 on the test's own clock
+        idle0 = {"id": 0, "n_ctx": 524288, "is_processing": False}
+        idle1 = {"id": 1, "n_ctx": 524288, "is_processing": False}
+        r0 = self.rec(0, 1006.0, 0.0, 900.0, 90000)   # decode [1006, 1906], listed from frame 1907 on
+        r1s = [self.rec(1, 1010.0 + 4 * k, 0.0, 2.0, 200) for k in range(227)]   # starts to 1914, ends 1916
+        for t in range(1000, 1921):
+            if t < 1100:   # the last good reads list both slots; from 1100 every read returns no rows
+                row0 = self.dcf(0, 1006.0, 100.0 * (t - 1006.0), 0.0) if 1006 <= t else idle0
+                live = [r["time"] for r in r1s if r["time"] <= t < r["time"] + 2.0]
+                row1 = self.dcf(1, live[0], 100.0 * (t - live[0]), 0.0) if live else idle1
+                slots = [row0, row1]
+            else:
+                slots = []
+            fin = sorted(([r0] if t >= 1907 else []) + [r for r in r1s if t >= r["time"] + 3.0],
+                         key=lambda r: r["time"] + r["duration_s"], reverse=True)
+            self.frame(mod, slots, self.GEN, records=fin[:12])   # only the newest 12 finished records show
+        self.assertAlmostEqual(mod.TOT.get("gen_s", 0.0), 906.0, places=6)   # [1006, 1908] + 2 + 2
+
+
+class DetailBasaltServer(HTTPServer):
+    engine = {}          # the /metrics "engine" block the test sets
+    slots = []           # the /slots list the test sets
+    requests = []        # the /metrics finished-request records the test sets
+
+
+class DetailBasaltHandler(StubHandler):
+    # a Basalt stub whose /metrics engine block, finished records and /slots list are set per test
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": self.server.engine, "live": {},
+                         "requests": self.server.requests,
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsBasaltSlotDetailTest(unittest.TestCase):
+    """The last-request line under every Basalt slot line (the newest finished record's prompt, its
+    cached share, time to first token, output, decode rate and draft acceptance) and the Experts line
+    of a routed-experts model. Static layout: both are always there for Basalt and never for Maya or
+    llama.cpp."""
+    BUSY = {"id": 0, "n_ctx": 131072, "is_processing": True, "state": "decoding", "ctx_used": 71072}
+    IDLE = {"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
+    QWEN = {"slot": 0, "prompt_tokens": 70273, "reused": 70189, "ttft_s": 0.51, "output_tokens": 1500,
+            "decode_tok_s": 228.7, "drafts_offered": 3613, "drafts_accepted": 2593}
+    QWEN_LAST = "        last  70.3k in  99.9% cached  ttft 0.51s  1500 out  228.7 tok/s  acc 72%"
+    DASH_LAST = "        last      - in      - cached  ttft     -     - out      - tok/s  acc   -"
+    BAD_TTFT_LAST = "        last  70.3k in  99.9% cached  ttft     -  1500 out  228.7 tok/s  acc 72%"
+    EXPERTS = "Experts    VRAM  90.0%  peer card  10.0%  CPU/RAM   0.0%"
+    EXPERTS_DASH = "Experts    VRAM      -  peer card      -  CPU/RAM      -"
+
+    def run_dash(self, engine, slots, requests=None):
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = engine
+        server.slots = slots
+        server.requests = requests or []
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    @staticmethod
+    def detail_after(stdout, sid):
+        """The line right after the slot's own line."""
+        lines = stdout.splitlines()
+        i = next(i for i, ln in enumerate(lines) if ln.startswith(f"Slot {sid} "))
+        return lines[i + 1]
+
+    @staticmethod
+    def experts_lines(stdout):
+        return [ln for ln in stdout.splitlines() if ln.startswith("Experts")]
+
+    def test_last_line_under_a_busy_row(self):
+        out = self.run_dash({}, [self.BUSY], [self.QWEN])
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
+
+    def test_last_line_of_a_slot_without_a_record_is_all_dashes(self):
+        out = self.run_dash({}, [{"id": 0}])
+        d = self.detail_after(out, 0)
+        self.assertEqual(d, self.DASH_LAST)   # no request seen yet: a dash in every column
+        self.assertEqual(d.rindex("acc "), self.QWEN_LAST.rindex("acc "))   # the columns are fixed
+
+    def test_last_line_indents_and_lengths_ignore_the_gpu_labels(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0, "card": c}
+                for i, c in enumerate([0, 0, 1, 1])]
+        pool, plain = self.run_dash({}, rows), self.run_dash({}, [{k: v for k, v in r.items() if k != "card"}
+                                                                 for r in rows])
+        for stdout in (pool, plain):   # the last-request line sits at its own fixed indent
+            for sid in range(4):
+                d = self.detail_after(stdout, sid)
+                self.assertTrue(d.startswith(" " * 8 + "last  "), d)
+                self.assertEqual(len(d), len(self.DASH_LAST))
+
+    def test_experts_line_weights_lookups(self):
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 0.6, "peer": 0.4, "cpu": 0, "lookups_s": 1000}},
+                {"id": 1, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 3000}}]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS])   # (0.6x1000 + 1.0x3000) / 4000 = 90%
+
+    def test_experts_line_dashes_without_hit_dicts(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": True, "ctx_used": 0, "hit": None}
+                for i in range(2)]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS_DASH])
+        self.assertEqual(len(self.EXPERTS_DASH), len(self.EXPERTS))   # the dash columns line up
+
+    def test_no_experts_line_without_expert_total(self):
+        out = self.run_dash(BASALT_ENGINE, [self.BUSY])   # this model has no routed experts
+        self.assertEqual(self.experts_lines(out), [])
+
+    def load_mod(self, name):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        return mod
+
+    def test_k_field_is_six_columns_for_every_count(self):
+        mod = self.load_mod("llm_stats_k_field")
+        for v in (0, 99949, 999949, 999999, 10 ** 9, -5, "x"):   # a tenth would run wide, the dash too
+            self.assertEqual(len(mod.k_field(v, 999999.0)), 6, v)
+        self.assertEqual(mod.k_field(999999, 999999.0), " 1000k")   # 1000.0k would not fit
+        self.assertEqual(mod.k_field("x", 999999.0), "     -")
+
+    def test_last_line_is_one_fixed_width_within_80_columns(self):
+        mod = self.load_mod("llm_stats_detail_width")
+        widest = {"prompt_tokens": 99949, "reused": 99949, "ttft_s": 99999, "output_tokens": 99999,
+                  "decode_tok_s": 9999.9, "drafts_offered": 100, "drafts_accepted": 100}
+        absurd = {k: 1e17 for k in widest}   # is_num() still calls these numbers: no column may run wide
+        for rec in (widest, absurd, {}, self.QWEN):   # widest, absurd, bare and a real request: one length
+            line = mod.slot_last(rec)
+            self.assertLessEqual(len(line), 80, line)
+            self.assertEqual(len(line), len(mod.slot_last(widest)), f"{rec}:\n{line}")
+
+    def test_last_line_dashes_a_field_that_is_not_a_number(self):
+        mod = self.load_mod("llm_stats_detail_nonnumeric")
+        plain = mod.slot_last(self.QWEN)
+        self.assertIn("ttft 0.51s", plain)
+        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20, float("nan")):   # present, not a number
+            for key in ("ttft_s", "output_tokens", "decode_tok_s", "prompt_tokens", "reused",
+                        "drafts_accepted"):
+                line = mod.slot_last({**self.QWEN, key: bad})
+                self.assertEqual(len(line), len(plain), f"{key}={bad!r}:\n{line}")   # the width holds
+                self.assertNotIn(str(bad)[:6], line, f"{key}={bad!r}:\n{line}")
+            self.assertIn("ttft     -", mod.slot_last({**self.QWEN, "ttft_s": [1]}))
+
+    def test_a_record_with_a_non_numeric_ttft_still_renders(self):
+        for bad in ([1], {"a": 1}, True, 2 ** 70, "x" * 20):   # run_dash asserts the exit status itself
+            out = self.run_dash({}, [self.BUSY], [{**self.QWEN, "ttft_s": bad}])
+            self.assertEqual(self.detail_after(out, 0), self.BAD_TTFT_LAST)
+
+    def test_an_idle_slot_holds_the_line_of_its_last_request(self):
+        # Basalt resets the slot row when a request ends, but it still lists the finished record
+        out = self.run_dash({}, [self.IDLE], [self.QWEN])
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
+
+    def test_the_line_holds_the_record_after_it_drops_out_of_metrics(self):
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine, server.slots, server.requests = {}, [self.IDLE], [self.QWEN]
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_detail_frames")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                       "--port", str(server.server_address[1])]))
+        self.assertIn(self.QWEN_LAST, mod.render().splitlines())
+        server.requests = []   # Basalt stops listing the finished request: the line holds
+        self.assertIn(self.QWEN_LAST, mod.render().splitlines())
+
+    def test_a_record_is_only_shown_under_its_own_slot(self):
+        out = self.run_dash({}, [self.IDLE, dict(self.IDLE, id=1)], [dict(self.QWEN, slot=1)])
+        self.assertEqual(self.detail_after(out, 0), self.DASH_LAST)
+        self.assertEqual(self.detail_after(out, 1), self.QWEN_LAST)
+
+    def test_every_state_renders_two_lines_with_the_same_columns(self):
+        rows = [self.IDLE, self.IDLE,   # idle without and with a record
+                {"id": 2, "n_ctx": 131072, "is_processing": True, "state": "prefill", "ctx_used": 31000,
+                 "prefill_done": 31000, "prompt_tokens": 70273},
+                {"id": 3, "n_ctx": 131072, "is_processing": True, "state": "decoding", "ctx_used": 71072,
+                 "tok_s": 231.4, "generated": 812}]
+        lines = self.run_dash({}, rows, [dict(self.QWEN, slot=1)]).splitlines()
+        slot_ix = [i for i, ln in enumerate(lines) if ln.startswith("Slot ")]
+        self.assertEqual(len(slot_ix), 4)   # every slot is a line and its last-request line
+        firsts = [lines[i] for i in slot_ix]
+        details = [lines[i + 1] for i in slot_ix]
+        self.assertEqual(len({len(d) for d in details}), 1, details)   # the same length always
+        for ln in firsts:   # the ctx, bar and live columns never move
+            self.assertEqual(ln.index("/"), 28, ln)
+            self.assertEqual(ln.index("["), 34, ln)
+            self.assertEqual(ln.index("]"), 51, ln)
+        self.assertEqual([len(ln) for ln in firsts[:2]], [52, 52])   # idle: no live field, rstripped
+        self.assertEqual([ln[52:54] for ln in firsts[2:]], ["  ", "  "])   # the live field: column 55
+        self.assertEqual([ln[54:58] for ln in firsts[2:]], ["read", " 231"])
+
+    def test_once_output_carries_no_escape_codes(self):
+        self.assertNotIn("\033", self.run_dash({}, [self.BUSY], [self.QWEN]))   # run_dash runs --once
+
+    def test_a_line_1_field_that_is_huge_or_not_a_number_holds_the_columns(self):
+        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 71072,
+               "state": "decoding", "tok_s": 231.4, "generated": 812,
+               "prefill_done": 31000, "prompt_tokens": 70273}
+        for state in ("decoding", "prefill"):
+            for key in ("tok_s", "generated", "ctx_used", "prefill_done", "prompt_tokens"):
+                for bad in (1e17, -5, "x", None):   # huge, negative, a string, missing (run_dash: exit 0)
+                    out = self.run_dash({}, [dict(row, state=state, **{key: bad})])
+                    for ln in out.splitlines():
+                        if not ln.startswith("Slot "):
+                            continue
+                        self.assertLessEqual(len(ln), 80, f"{state} {key}={bad!r}:\n{out}")
+                        self.assertEqual(ln.index("/"), 28, ln)   # the same columns as every other frame
+                        self.assertEqual(ln.index("["), 34, ln)
+                        self.assertEqual(ln.index("]"), 51, ln)
+
+    def test_a_slot_line_survives_an_unusable_n_ctx(self):
+        row = {"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 71072,
+               "state": "decoding", "tok_s": 231.4, "generated": 812}
+        for bad in ("x", -5, 1e17):   # the "/Nk" label: dashed or clamped, never a crash or a wide line
+            out = self.run_dash({}, [dict(row, n_ctx=bad)])   # run_dash asserts the exit status itself
+            lines = [ln for ln in out.splitlines() if ln.startswith("Slot ")]
+            self.assertTrue(lines, out)
+            for ln in lines:
+                self.assertLessEqual(len(ln), 80, f"n_ctx={bad!r}:\n{out}")
+        self.assertIn("/-", self.run_dash({}, [dict(row, n_ctx="x")]))   # a string or negative: a dash
+        self.assertIn("/-", self.run_dash({}, [dict(row, n_ctx=-5)]))
+        self.assertIn("/9999k", self.run_dash({}, [dict(row, n_ctx=1e17)]))   # huge: clamped
+
+    def test_a_record_lands_on_the_slot_that_ran_it_not_the_index_it_names(self):
+        # in pool mode Basalt names the lowest free index in a record's "slot" unless /slots was read
+        # while the request ran: the row's "started" and the record's "time" are what identify the row
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = {}
+        server.slots = [{"id": 3, "n_ctx": 131072, "is_processing": True, "state": "decoding",
+                         "ctx_used": 71072, "started": 1000.0}]
+        server.requests = []
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_detail_owner")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                       "--port", str(server.server_address[1])]))
+        self.assertIn(self.DASH_LAST, mod.render().splitlines())   # running: nothing finished to show
+        server.slots = [self.IDLE, dict(self.IDLE, id=3)]   # the request ended: every row idle again
+        server.requests = [dict(self.QWEN, time=1000.0)]   # listed as slot 0, but slot 3 ran it
+        out = "\n".join(mod.render().splitlines())
+        self.assertEqual(self.detail_after(out, 3), self.QWEN_LAST)
+        self.assertEqual(self.detail_after(out, 0), self.DASH_LAST)
+
+    def test_a_record_of_an_unseen_start_stays_under_the_slot_it_names(self):
+        out = self.run_dash({}, [self.IDLE, dict(self.IDLE, id=3)], [self.QWEN])   # its start never seen
+        self.assertEqual(self.detail_after(out, 0), self.QWEN_LAST)
+        self.assertEqual(self.detail_after(out, 3), self.DASH_LAST)
+
+    def test_experts_line_ignores_the_stale_hits_of_idle_rows(self):
+        rows = [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 0}} for i in range(2)]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out), [self.EXPERTS_DASH])
+
+    def test_experts_line_of_a_busy_row_without_lookups_s_is_its_own_split(self):
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                 "hit": {"vram": 0.25, "peer": 0.75, "cpu": 0, "lookups_s": None}},
+                {"id": 1, "n_ctx": 131072, "is_processing": False, "ctx_used": 0,
+                 "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 5000}}]
+        out = self.run_dash({"expert_total": 256}, rows)
+        self.assertEqual(self.experts_lines(out),   # one usable busy row: no weighting, its own split
+                         ["Experts    VRAM  25.0%  peer card  75.0%  CPU/RAM   0.0%"])
+
+    def test_experts_line_stays_dashed_after_the_engine_block_clears(self):
+        # in-process frames on one target: Basalt clears its engine block while the engine restarts
+        server = DetailBasaltServer(("127.0.0.1", 0), DetailBasaltHandler)
+        server.engine = {"expert_total": 256}
+        server.slots = [{"id": 0, "n_ctx": 131072, "is_processing": True, "ctx_used": 0,
+                         "hit": {"vram": 1.0, "peer": 0, "cpu": 0, "lookups_s": 100}}]
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_experts_frames")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(server.server_address[1])]))
+        self.assertEqual(self.experts_lines(mod.render()),
+                         ["Experts    VRAM 100.0%  peer card   0.0%  CPU/RAM   0.0%"])
+        server.engine = {}   # the restart: expert_total is gone, but the line stays (dashed)
+        self.assertEqual(self.experts_lines(mod.render()), [self.EXPERTS_DASH])
+
+    def test_llamacpp_gets_neither_detail_nor_experts_lines(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("cache ", out.stdout)
+        self.assertNotIn("Experts", out.stdout)
+
+
 class LlmStatsGpuTest(unittest.TestCase):
     """The dashboard's GPU lines on a two-card box: the cards the server on --port actually holds.
     Stub nvidia-smi and ss sit first on PATH; /proc is a fake tree under LLM_STATS_PROC."""
@@ -1350,7 +2216,7 @@ class LlmStatsGpuTest(unittest.TestCase):
 
     def serve(self):
         server = HTTPServer(("127.0.0.1", 0), LlamaCppHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -1471,6 +2337,267 @@ exit 1
 """
 
 
+class PoolBasaltServer(HTTPServer):
+    engine = {}          # the /metrics "engine" block the test sets
+    slots = []           # the /slots list the test sets
+
+
+class PoolBasaltHandler(StubHandler):
+    # a Basalt stub whose /metrics engine block and /slots list are set per test
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": self.server.engine, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsPoolTest(unittest.TestCase):
+    """A Basalt --gpu-mode pool server: the header names the mode and its GPUs, and every slot line
+    is labelled with the GPU its card sits on. The stub ss, nvidia-smi and fake /proc machinery are
+    LlmStatsGpuTest's methods by reference, not by subclassing: its tests must not run a second time."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    POOL = ["basalt", "--serve", "--model", "m", "--gpu", "0,1", "--gpu-mode", "pool"]
+
+    def cmdline(self, pid, argv):
+        """Write the pid's cmdline in the fake /proc: argv NUL-joined, as the kernel writes it."""
+        (self.proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+    def serve(self, engine, slots):
+        server = PoolBasaltServer(("127.0.0.1", 0), PoolBasaltHandler)
+        server.engine = engine
+        server.slots = slots
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    @staticmethod
+    def rows(cards):
+        return [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0, "card": c}
+                for i, c in enumerate(cards)]
+
+    def pool_run(self, argv, engine_extra, slots):
+        """One frame against a pool stub: the fake /proc holds listener 4000, who leads the session whose
+        child 4001 is the basalt engine; argv None leaves that child without any readable cmdline."""
+        port = self.serve({"version": "0.5.7", "quant": "Q4_K_XL", "kv": "int8", **engine_extra}, slots)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4001, GPU-BBBB\n")
+        if argv is not None:
+            self.cmdline(4001, argv)
+        out = self.run_dash(port, "--engine", "basalt")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def assert_slot_prefixes(self, stdout, prefixes):
+        lines = [ln for ln in stdout.splitlines() if ln.startswith("Slot ")]
+        self.assertEqual(len(lines), len(prefixes), stdout)
+        for ln, prefix in zip(lines, prefixes):
+            self.assertTrue(ln.startswith(prefix), f"{ln!r} does not start with {prefix!r}")
+
+    def test_pool_header_and_slot_labels(self):
+        out = self.pool_run(self.POOL, {}, self.rows([0, 0, 1, 1]))
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
+
+    def test_pool_labels_follow_the_gpu_order(self):
+        # --gpu 1,0: card 0 is physical GPU 1 and card 1 is GPU 0
+        argv = ["basalt", "--serve", "--model", "m", "--gpu", "1,0", "--gpu-mode", "pool"]
+        out = self.pool_run(argv, {}, self.rows([0, 0, 1, 1]))
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 1  ", "Slot 1 GPU 1  ",
+                                        "Slot 2 GPU 0  ", "Slot 3 GPU 0  "])
+
+    def test_pool_cards_from_engine_slot_cards(self):
+        # /slots rows without a card field: the engine block's slot_cards names every slot's card
+        out = self.pool_run(self.POOL, {"slot_cards": "0,0,1,1"},
+                            [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
+                             for i in range(4)])
+        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
+
+    def test_one_card_server_stays_unlabelled(self):
+        out = self.pool_run(["basalt", "--serve", "--model", "m", "--gpu", "0"], {}, self.rows([0, 0]))
+        head = out.splitlines()[1]
+        self.assertTrue(head.endswith("kv int8"), head)   # header byte-identical: no gpu-mode, no GPUs
+        self.assertNotIn("gpu-mode", out)
+        self.assertNotIn("(GPU", out)
+        self.assert_slot_prefixes(out, ["Slot 0        ", "Slot 1        "])
+
+    def test_pool_without_cmdline_labels_with_card_numbers(self):
+        # no cmdline file to read: the header stays plain, the slots are labelled with their card numbers
+        out = self.pool_run(None, {}, self.rows([0, 0, 1, 1]))
+        self.assertNotIn("gpu-mode", out.splitlines()[1])
+        self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
+                                        "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
+
+
+REDISCOVER_STUB = r"""#!/bin/sh
+if [ -e "__FAIL__" ]; then exit 1; fi
+cat "__LIST__"
+"""
+
+
+class RediscoverClock:
+    """A fake time module for the live view: the test advances t itself, so the 5 s rediscovery wait is exact."""
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def monotonic(self):
+        return self.t
+
+    def time(self):
+        return 1700000000.0 + self.t
+
+    def sleep(self, _seconds):
+        pass
+
+
+class LlmStatsRediscoverTest(unittest.TestCase):
+    """--rediscover: the live view asks llm-serve again every 5 s, so a server that stopped and another one
+    started on its port shows up without a restart. A stub llm-serve prints the "<port> <pid>" rows the test
+    wrote (and fails while a flag file exists); --gpus all plus a stub nvidia-smi keep the real machine's GPU
+    output out of every assertion, so no frame ever asks the real machine who listens on a port."""
+    GPUS_CSV = "0, 10, 1234, 97887, 60.5, 41\n"
+    PID_A, PID_B = 4001, 4002   # only ever compared to each other: no process with these pids is touched
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="llm-stats-rediscover-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        gpus = self.tmp / "gpus.csv"
+        gpus.write_text(self.GPUS_CSV)
+        nvidia = self.tmp / "nvidia-smi"
+        nvidia.write_text(MULTI_NVIDIA_STUB.replace("__GPUS__", str(gpus)))
+        nvidia.chmod(0o755)
+        self.listing = self.tmp / "ports.txt"
+        self.fail_flag = self.tmp / "fail"
+        self.stub = self.tmp / "llm-serve"
+        self.stub.write_text(REDISCOVER_STUB.replace("__FAIL__", str(self.fail_flag))
+                                             .replace("__LIST__", str(self.listing)))
+        self.stub.chmod(0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.tmp}{os.pathsep}{os.environ['PATH']}"   # frame()'s nvidia-smi too
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.a, self.b = self.serve(), self.serve()
+
+    def serve(self):
+        server = serve(LlamaCppHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def load(self):
+        """The module in-process against stub A on --port, live view, on the clock the test advances."""
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("llm_stats_rediscover", str(SCRIPT))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("llm_stats_rediscover", loader))
+        loader.exec_module(mod)
+        mod.configure(mod.p.parse_args(["--port", str(self.a), "--host", "127.0.0.1", "--gpus", "all",
+                                      "--engine", "llamacpp", "--rediscover", str(self.stub)]))
+        mod.ONCE = False
+        self.clock = RediscoverClock()
+        mod.time = self.clock
+        self.list_servers((self.a, self.PID_A))
+        return mod
+
+    def list_servers(self, *rows):
+        """What the stub answers next: "<port> <pid>" rows; none at all means it found no server."""
+        self.listing.write_text("".join(f"{port} {pid}\n" for port, pid in rows))
+
+    def advance(self, seconds):
+        self.clock.t += seconds
+
+    def ports(self, mod):
+        return [t["PORT"] for t in mod.PORTS]
+
+    def test_a_new_server_on_another_port_takes_the_screen_over(self):
+        mod = self.load()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", mod.frame())
+        self.list_servers((self.b, self.PID_B))   # Qwen stopped, DeepSeek started in its place
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertNotIn(f"@ http://127.0.0.1:{self.a}", frame)
+        self.assertEqual(self.ports(mod), [self.b])
+
+    def test_earlier_than_five_seconds_nothing_is_rediscovered(self):
+        mod = self.load()
+        mod.frame()   # the first frame asks right away
+        self.list_servers((self.b, self.PID_B))
+        self.advance(2)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)   # the old target is still shown
+        self.assertNotIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertEqual(self.ports(mod), [self.a])
+
+    def test_a_new_pid_on_the_same_port_starts_a_fresh_target(self):
+        mod = self.load()
+        mod.frame()
+        old, old_tot = mod.PORTS[0], mod.PORTS[0]["TOT"]
+        self.list_servers((self.a, self.PID_B))   # the same port, another process holds it now
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIsNot(mod.PORTS[0], old)
+        self.assertIsNot(mod.PORTS[0]["TOT"], old_tot)   # no measured numbers carry across servers
+        self.assertEqual(self.ports(mod), [self.a])
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+
+    def test_the_same_pid_on_the_same_port_keeps_the_target_and_its_state(self):
+        mod = self.load()
+        mod.frame()
+        old, old_tot = mod.PORTS[0], mod.PORTS[0]["TOT"]
+        self.advance(5)
+        mod.frame()   # the same pid answers again: the very same dict, state and all
+        self.assertIs(mod.PORTS[0], old)
+        self.assertIs(mod.PORTS[0]["TOT"], old_tot)
+
+    def test_a_failing_discovery_changes_nothing(self):
+        mod = self.load()
+        mod.frame()
+        old = mod.PORTS[0]
+        self.list_servers((self.b, self.PID_B))
+        self.fail_flag.write_text("")
+        self.advance(5)
+        frame = mod.frame()
+        self.assertIs(mod.PORTS[0], old)
+        self.assertEqual(self.ports(mod), [self.a])
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+
+    def test_nothing_listed_falls_back_to_the_ports_given_at_start(self):
+        mod = self.load()
+        mod.frame()
+        self.list_servers((self.b, self.PID_B))
+        self.advance(5)
+        mod.frame()
+        self.assertEqual(self.ports(mod), [self.b])
+        self.list_servers()   # llm-serve found no server: it falls back to the ports it was given
+        self.advance(5)
+        mod.frame()
+        self.assertEqual(self.ports(mod), [self.a])
+
+    def test_once_never_asks_the_llm_serve(self):
+        mod = self.load()
+        mod.ONCE = True   # one frame, no live view: the stub is never consulted
+        self.list_servers((self.b, self.PID_B))
+        self.advance(60)
+        frame = mod.frame()
+        self.assertIn(f"@ http://127.0.0.1:{self.a}", frame)
+        self.assertNotIn(f"@ http://127.0.0.1:{self.b}", frame)
+        self.assertEqual(self.ports(mod), [self.a])
+
+
 class LlmStatsMultiPortTest(unittest.TestCase):
     """Several --port targets on one screen: one block per port in the order given, one blank line
     between the blocks, the footer once at the end. --gpus all plus a stub nvidia-smi printing a
@@ -1478,6 +2605,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
     GPUS_CSV = ("0, 10, 1234, 97887, 60.5, 41\n"
                 "1, 99, 89498, 97887, 300.2, 61\n")
     FOOTER = "last = most recent request, avg = since server start. Ctrl+C to exit."
+    BASALT_FOOTER = "all slots; last = newest done, avg = since this view started. Ctrl+C to exit."
     MAYA_FOOTER = "last = newest request, avg(N) = over the N listed. Ctrl+C to exit."
     CLEAR = "\033[H\033[2J"
 
@@ -1594,7 +2722,7 @@ class LlmStatsMultiPortTest(unittest.TestCase):
 
     def serve_handler(self, handler, cls=HTTPServer):
         server = cls(("127.0.0.1", 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
@@ -1618,11 +2746,11 @@ class LlmStatsMultiPortTest(unittest.TestCase):
         basalt = self.serve_handler(BasaltHandler)
         maya = self.serve_handler(MayaHandler, MayaServer)
         frame = self.load_frames_module(basalt, maya).frame()
-        self.assertEqual(frame.splitlines()[-2:], [self.FOOTER, self.MAYA_FOOTER])
-        self.assertEqual(frame.count(self.FOOTER), 1)   # the block itself no longer carries it
+        self.assertEqual(frame.splitlines()[-2:], [self.BASALT_FOOTER, self.MAYA_FOOTER])
+        self.assertEqual(frame.count(self.BASALT_FOOTER), 1)   # the block itself no longer carries it
         self.assertEqual(frame.count(self.MAYA_FOOTER), 1)
         frame = self.load_frames_module(maya, basalt).frame()   # order follows the blocks, not the engine
-        self.assertEqual(frame.splitlines()[-2:], [self.MAYA_FOOTER, self.FOOTER])
+        self.assertEqual(frame.splitlines()[-2:], [self.MAYA_FOOTER, self.BASALT_FOOTER])
         self.assertEqual(frame.count("Ctrl+C to exit."), 2)
 
     def test_frame_prints_one_footer_for_two_same_engine_servers(self):
@@ -1630,7 +2758,176 @@ class LlmStatsMultiPortTest(unittest.TestCase):
                                         self.serve_handler(BasaltHandler)).frame()
         self.assertIn("Basalt @", frame)
         self.assertEqual(frame.count("Ctrl+C to exit."), 1)
-        self.assertEqual(frame.splitlines()[-1], self.FOOTER)
+        self.assertEqual(frame.splitlines()[-1], self.BASALT_FOOTER)   # in-process frame(): the live footer
+
+
+WIDTH_MODEL = "m" * 60
+LONG_MODEL = "m" * 120
+WIDE_SLOT_READ = {
+    "id": 0, "n_ctx": 999999999, "is_processing": True, "state": "prefill",
+    "ctx_used": 999999999, "prompt_read": 111111111, "prompt_total": 999999999,
+    "prefill_done": 111111111, "prompt_tokens": 999999999, "reused": None,
+    "generated": 0, "max_tokens": 999999999, "tok_s": 123456.7,
+    "drafts_offered": 999999999, "drafts_accepted": 888888888, "card": 0,
+}
+WIDE_SLOT_GEN = {
+    "id": 1, "n_ctx": 999999999, "is_processing": True, "state": "decoding",
+    "ctx_used": 999999999, "prompt_read": 999999999, "prompt_total": 999999999,
+    "prefill_done": 999999999, "prompt_tokens": 999999999, "reused": 0,
+    "generated": 499999999, "max_tokens": 999999999, "tok_s": 123456.7,
+    "drafts_offered": 999999999, "drafts_accepted": 888888888, "card": 1,
+}
+WIDE_PROM = (
+    "llamacpp:prompt_tokens_total{model=\"wide\"} 999999999\n"
+    "llamacpp:prompt_tokens_cached_total{model=\"wide\"} 123456789\n"
+    "llamacpp:prompt_seconds_total{model=\"wide\"} 1234.5\n"
+    "llamacpp:tokens_predicted_total{model=\"wide\"} 999999999\n"
+    "llamacpp:tokens_predicted_seconds_total{model=\"wide\"} 1234.5\n"
+    "llamacpp:requests_processing{model=\"wide\"} 2\n"
+    "llamacpp:requests_deferred{model=\"wide\"} 99999999\n"
+)
+WIDE_POOL_ENGINE = {"version": "0.5.7", "quant": "Q4_K_XL", "kv": "int8", "slot_cards": "0,1"}
+WIDE_POOL_LIVE = {
+    "state": "generating", "phase": "thinking", "prompt_tokens": 999999999,
+    "generated": 499999999, "elapsed_s": 9999.9, "tok_s": 123456.7,
+    "prefill_tok_s_mean": 777777.7, "slots": {"active": 2}, "queued": 99999999,
+}
+WIDE_POOL_TOTALS = {
+    "requests": 123456789, "prompt": 999999999, "reused": 123456789,
+    "prompt_ms": 12345678.9, "written": 999999999, "decode_ms": 12345678.9,
+}
+WIDE_MAYA_LIVE = {
+    "state": "reading", "phase": "reading the prompt", "prompt_read": 111111111,
+    "prompt_total": 999999999, "prompt_tokens": 999999999, "prompt_reused": 222222222,
+    "generated": 0, "max_tokens": 999999999, "elapsed_s": 9999.9, "tok_s": 123456.7,
+    "tok_s_mean": 111111.1, "prefill_tok_s_mean": 777777.7,
+}
+WIDE_MAYA_REQUEST = {
+    "prompt_tokens": 999999999, "reused": 222222222, "prompt_ms": 12345.6,
+    "engine_generated": 999999999, "decode_ms": 12345.6, "output_tokens": 999999999,
+    "prefill_tok_s": 888888.8, "decode_tok_s": 123456.7,
+}
+WIDE_MAYA_BODY = {
+    "engine": {"model_label": "Wide V4.1", "version": "wide-0.1", "kv": "fp4"},
+    "live": WIDE_MAYA_LIVE, "requests": [WIDE_MAYA_REQUEST],
+    "totals": {"prompt_tokens": 999999999, "reused": 123456789, "output_tokens": 999999999},
+}
+
+
+class WidePoolServer(HTTPServer):
+    model = WIDTH_MODEL
+    engine = WIDE_POOL_ENGINE
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WidePoolHandler(StubHandler):
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": self.server.model, "meta": {"n_ctx": 999999999}}]},
+            "/metrics": {"engine": self.server.engine, "live": WIDE_POOL_LIVE,
+                         "totals": WIDE_POOL_TOTALS},
+            "/slots": self.server.slots,
+        })
+
+
+class WideMayaServer(MayaServer):
+    model = WIDTH_MODEL
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WideMayaHandler(MayaHandler):
+    def do_GET(self):
+        if self.path == "/v1/status":
+            self.respond({"/v1/status": {"service": "maya", "model": self.server.model}})
+        elif self.path == "/v1/models":
+            self.respond({"/v1/models": {"data": [{"id": self.server.model}]}})
+        elif self.path == "/slots":
+            self.respond({"/slots": self.server.slots})
+        else:
+            super().do_GET()
+
+
+class WideLlamaServer(HTTPServer):
+    model = WIDTH_MODEL
+    metrics = WIDE_PROM
+    slots = [WIDE_SLOT_READ, WIDE_SLOT_GEN]
+
+
+class WideLlamaHandler(StubHandler):
+    def do_GET(self):
+        self.respond({
+            "/health": {"status": "ok"},
+            "/v1/models": {"data": [{"id": self.server.model, "meta": {"n_ctx": 999999999}}]},
+            "/metrics": self.server.metrics,
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsWidth80Test(unittest.TestCase):
+    """Every visible dashboard line fits 80 columns, even with huge counts and a 60-character model."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    cmdline = LlmStatsPoolTest.cmdline
+    POOL = LlmStatsPoolTest.POOL
+
+    def serve(self, handler, server_cls=HTTPServer, attrs=None):
+        server = server_cls(("127.0.0.1", 0), handler)
+        for k, v in (attrs or {}).items():
+            setattr(server, k, v)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def assert_width(self, out):
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(out.stdout)
+        for i, line in enumerate(out.stdout.splitlines()):
+            self.assertLessEqual(len(line), 80, line)
+            if i:   # only the header (a long model name) may need render()'s last-resort cut: every other
+                self.assertFalse(line.endswith("~"), line)   # line has to fit by its own layout
+
+    def test_basalt_pool_frame_fits_80_columns(self):
+        port = self.serve(WidePoolHandler, WidePoolServer, {"model": WIDTH_MODEL})
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4001, GPU-BBBB\n")
+        self.cmdline(4001, self.POOL)
+        self.assert_width(self.run_dash(port, "--engine", "basalt", "--gpus", "all"))
+
+    def test_maya_frame_fits_80_columns(self):
+        port = self.serve(WideMayaHandler, WideMayaServer,
+                          {"model": WIDTH_MODEL, "metrics_body": WIDE_MAYA_BODY,
+                           "prometheus": WIDE_PROM})
+        self.assert_width(self.run_dash(port, "--engine", "maya", "--gpus", "all"))
+
+    def test_llamacpp_frame_fits_80_columns(self):
+        port = self.serve(WideLlamaHandler, WideLlamaServer, {"model": WIDTH_MODEL})
+        self.assert_width(self.run_dash(port, "--engine", "llamacpp", "--gpus", "all"))
+
+    def test_long_model_line_is_cut_to_80_columns(self):
+        port = self.serve(WideMayaHandler, WideMayaServer,
+                          {"model": LONG_MODEL, "metrics_body": WIDE_MAYA_BODY,
+                           "prometheus": WIDE_PROM})
+        out = self.run_dash(port, "--engine", "maya", "--gpus", "all")
+        self.assert_width(out)
+        self.assertEqual(len(out.stdout.splitlines()[0]), 80)
+        self.assertTrue(out.stdout.splitlines()[0].endswith("~"))
+
+    def test_cannot_reach_line_fits_80_columns(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        out = self.run_dash(port, "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        line = next(ln for ln in out.stdout.splitlines() if ln.startswith("Cannot reach"))
+        self.assertLessEqual(len(line), 80)
 
 
 if __name__ == "__main__":
