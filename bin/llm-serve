@@ -205,7 +205,7 @@ Environment overrides:
   GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer, split or pool, needed when GPUS names two or
                      more cards or is all (default: split for qwen, peer for deepseek); refused when GPUS is a
                      single card; pool (qwen only): a full copy of the model on each card
-  PARALLEL=N         qwen: batch slots, 1-8 (default 1); above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context
+  PARALLEL=N         qwen and deepseek: batch slots, 1-8 (default 1); for qwen, above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context; for deepseek, the slots share max-context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
                      (default: 16384 for qwen, 2048 for deepseek)
@@ -222,6 +222,7 @@ Environment overrides:
   The CONV_CACHE_* names are shared: a value exported for qwen also applies to deepseek.
   PORT=N             Server port (default: 8000)
   PORT2=N            qwen-pair and duo: port of the second (GPU 1) server (default: PORT+1)
+  PARALLEL2=N        qwen-pair and duo: batch slots of the second (GPU 1) server (default: PARALLEL for qwen-pair, 1 for duo)
   HOST=ADDR          Bind address (default: 0.0.0.0; 127.0.0.1 for qwen, deepseek and deepseek-maya, the Basalt/Maya profiles)
   MODELS=DIR         Models root directory (default: ~/dev/models)
   LOG_DIR=DIR        Log directory (default: ~/dev/engines/logs)
@@ -639,6 +640,12 @@ EOF
       echo "llm-serve: $PROFILE: PORT2 must differ from PORT (both $PORT)" >&2
       return 1
     fi
+    # PARALLEL2 sizes the second (GPU 1) server only; validate it like PARALLEL,
+    # before any start (also under DRY_RUN). Unset keeps the default used below.
+    if [[ -n "${PARALLEL2:-}" && ! "$PARALLEL2" =~ ^[1-8]$ ]]; then
+      echo "llm-serve: $PROFILE: PARALLEL2 must be a number from 1 to 8 (got: $PARALLEL2)" >&2
+      return 1
+    fi
     # Fail fast on a busy port, before the first server is even started.
     if [[ "${DRY_RUN:-0}" != 1 ]]; then
       local p
@@ -666,10 +673,11 @@ EOF
     if [[ "$PROFILE" == duo ]]; then
       # Qwen and deepseek already use separate configs, logs and conversation
       # folders, so the second server needs no LLM_SERVE_INSTANCE here.
-      LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 \
-        env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
+      LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" PARALLEL="${PARALLEL2:-1}" \
+        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
     else
-      GPUS=1 PORT="$port2" ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 LLM_SERVE_INSTANCE=gpu1 \
+      GPUS=1 PORT="$port2" PARALLEL="${PARALLEL2:-${PARALLEL:-1}}" \
+        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 LLM_SERVE_INSTANCE=gpu1 \
         env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
     fi
     if (( rc != 0 )); then
@@ -717,10 +725,10 @@ EOF
       return 1
     fi
   fi
-  # Only qwen reads PARALLEL; check it like GPUS above, before the GPU wait and
-  # any start, so a bad value fails fast (also under DRY_RUN). Basalt accepts
-  # 1 to 8 batch slots.
-  if [[ "$PROFILE" == qwen && ! "$PARALLEL" =~ ^[1-8]$ ]]; then
+  # Only qwen and deepseek read PARALLEL; check it like GPUS above, before the
+  # GPU wait and any start, so a bad value fails fast (also under DRY_RUN).
+  # Basalt accepts 1 to 8 batch slots.
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$PARALLEL" =~ ^[1-8]$ ]]; then
     echo "llm-serve: PARALLEL must be a number from 1 to 8 (got: $PARALLEL)" >&2
     return 1
   fi
@@ -974,9 +982,11 @@ EOF
         --argjson cc_slots "$CONV_CACHE_SLOTS" \
         --arg gpus "$GPUS" \
         --arg gpu_mode "$GPU_MODE" \
+        --argjson parallel "$PARALLEL" \
         '{version: 2,
           models: [{alias: "deepseek-v4.1-flash", model: $model, gpu: $gpus}
-                   + (if $gpu_mode != "" then {"gpu-mode": $gpu_mode} else {} end)],
+                   + (if $gpu_mode != "" then {"gpu-mode": $gpu_mode} else {} end)
+                   + (if $parallel > 1 then {parallel: $parallel} else {} end)],
           engine: ({"max-context": $ctx, "vram-reserve-mib": $rsv, "answer-room": 0,
                     vision: (if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end)}
                    + (if $spec == 0 then {spec: 0} else {} end)
@@ -989,7 +999,8 @@ EOF
       RUN_CWD="$BASALT_DS_DIR"
       CMD=("$BASALT_DS_DIR/bin/basalt" serve --config "$CONFIG" --python "$BASALT_DS_PYTHON" "$@")
       SYNC_ALIAS="deepseek-v4.1-flash"
-      SYNC_CTX="$ctx"
+      # Basalt divides max-context between the batch slots: opencode sees ctx/PARALLEL.
+      SYNC_CTX="$(( ctx / PARALLEL ))"
       ;;
     deepseek-maya)
       # DeepSeek-V4.1-Flash-1017 UD-Q2_K_XL on the Project Maya engine.
