@@ -310,7 +310,7 @@ EOF
       else
         pids="$(ss -ltnpH "sport = :$target_port" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
         for pid in $pids; do
-          if is_our_cmd "$pid"; then
+          if is_server_listener "$pid"; then
             stop_listener "$pid" && stopped=1
           else
             refused=1
@@ -328,7 +328,7 @@ EOF
       mapfile -t pids2 < <(ss -ltnpH 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un || true)
       for pid in "${pids2[@]}"; do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        is_our_cmd "$pid" || continue
+        is_server_listener "$pid" || continue
         stop_listener "$pid" && stopped=1
       done
     fi

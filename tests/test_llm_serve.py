@@ -1674,14 +1674,16 @@ class LlmServeStatsTest(unittest.TestCase):
     def test_ports_prints_nothing_and_exits_0_when_no_server_runs(self):
         self.assertEqual(self.run_ports(), [])
 
-    def stub_ss(self, *specs):
+    def stub_ss(self, *specs, alive_only=False):
         # Rewrite the stub `ss` so it reports these (port, pid) pairs, in the
-        # line format of `ss -ltnpH`.
+        # line format of `ss -ltnpH`. With alive_only, each line is guarded by
+        # `kill -0 <pid>`, so a listener disappears from `ss` once its pid dies.
         script = ["#!/bin/sh"]
         for port, pid in specs:
             line = (f'LISTEN 0 256 127.0.0.1:{port} 0.0.0.0:* '
                     f'users:(("python",pid={pid},fd=3))')
-            script.append(f"printf '%s\\n' '{line}'")
+            guard = f"kill -0 {pid} 2>/dev/null && " if alive_only else ""
+            script.append(f"{guard}printf '%s\\n' '{line}'")
         (self.stub_bin / "ss").write_text("\n".join(script) + "\n")
 
     def fake_listener(self, port, argv0, *args):
@@ -1734,6 +1736,100 @@ class LlmServeStatsTest(unittest.TestCase):
     def test_ports_ignores_a_helper_named_after_basalt(self):
         self.fake_listener(9314, "/x/bin/basalt-helper")
         self.assertEqual(self.run_ports(), [])
+
+    def run_stop(self, *args):
+        # --stop the way run_ports runs --ports: the same env, so the same stub
+        # `ss` (only the pairs stub_ss wrote) first on PATH. A stub `pgrep` that
+        # exits 1 makes the global pgrep in --stop find nothing, so it can never
+        # signal a real llama-server running on this machine. The timeout is
+        # above the 30 s port-release wait llm-serve does after a stop: the
+        # stub `ss` still reports the (now dead) listener, so that loop runs
+        # to its end before --stop returns.
+        pgrep = self.stub_bin / "pgrep"
+        pgrep.write_text("#!/bin/sh\nexit 1\n")
+        pgrep.chmod(0o755)
+        env = {
+            "PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "LOG_DIR": str(self.logs),
+        }
+        return subprocess.run(
+            [str(self.bin / "llm-serve"), "--stop", *args],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            env=env,
+        )
+
+    def test_stop_port_leaves_a_pytest_run_under_a_basalt_path(self):
+        # --stop finds this pid through `ss`: the old substring match took the
+        # "basalt" of the venv path and TERMed a pytest run in the Basalt tree.
+        self.fake_listener(9331, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "pytest", "serve/tests", "-q")
+        out = self.run_stop("9331")
+        self.assertIsNone(self.procs[-1].poll(),
+                          "pytest run under a basalt path was killed")
+        self.assertIn("not a server we manage", out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_stop_port_leaves_a_mock_engine_server(self):
+        # Basalt's own test suite runs `python -m serve.server --mock-engine
+        # --port <random>`; --stop must leave that test server alone.
+        self.fake_listener(9332, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "serve.server", "--mock-engine", "--port", "9332")
+        out = self.run_stop("9332")
+        self.assertIsNone(self.procs[-1].poll(),
+                          "mock-engine test server was killed")
+        self.assertIn("not a server we manage", out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_stop_all_leaves_a_pytest_run_under_a_basalt_path(self):
+        # Bare --stop sweeps every `ss` listener: the same pytest run must not
+        # be swept away by the old substring match.
+        self.fake_listener(9333, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "pytest", "serve/tests", "-q")
+        out = self.run_stop()
+        self.assertIsNone(self.procs[-1].poll(),
+                          "pytest run under a basalt path was killed")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_stop_port_stops_the_basalt_python_server(self):
+        # The legitimate Basalt server (argv is `python -m serve.server` under
+        # a basalt path) is still a server we manage: --stop must signal it.
+        self.fake_listener(9334, "/x/basalt-builds/basalt-pool/.venv/bin/python",
+                           "-m", "serve.server", "--engine-bin", "/x/bin/basalt")
+        p = self.procs[-1]
+        # Let the stub `ss` drop the listener once the pid is gone, so the
+        # port-release wait ends as soon as the server is down.
+        self.stub_ss((9334, p.pid), alive_only=True)
+        # Run --stop on a side thread that lets this test reap the fake
+        # process while it runs: our own child stays kill -0-able as a zombie
+        # until reaped, and llm-serve's TERM wait would otherwise spin its
+        # full 30 s on a pid that is already dead.
+        results = []
+
+        def capture_stop():
+            try:
+                results.append(self.run_stop("9334"))
+            except BaseException as exc:
+                results.append(exc)
+
+        stop = threading.Thread(target=capture_stop)
+        stop.start()
+        deadline = time.monotonic() + 40
+        while p.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        stop.join(timeout=90)
+        self.assertFalse(stop.is_alive(), "--stop did not finish")
+        self.assertIsNotNone(p.poll(), "basalt python server survived --stop")
+        self.assertEqual(len(results), 1, "--stop thread produced no result")
+        result = results[0]
+        streams = (result.stdout + result.stderr
+                   if isinstance(result, subprocess.CompletedProcess)
+                   else str(result))
+        self.assertNotIsInstance(result, BaseException, streams)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Stopped.", result.stdout, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
