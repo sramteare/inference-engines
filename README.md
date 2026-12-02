@@ -112,7 +112,8 @@ to the profile's alias, and that model's context limit to the `-c` in use, every
 time it starts a server. Each profile's `--alias` must have a matching entry
 under the `llamacpp` provider: see `opencode/llamacpp-provider.json`.
 Sessions already open keep their model until restarted. `OPENCODE_SYNC=0` turns
-this off.
+this off. `OPENCODE_SYNC=limit` updates only the context limit of that port's
+model; duo and qwen-pair use it for their second server.
 
 ## Benchmarks
 

@@ -2002,5 +2002,124 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertIn("Stopped.", result.stdout, result.stdout + result.stderr)
 
 
+class LlmServeOpencodeSyncTest(unittest.TestCase):
+    """OPENCODE_SYNC=limit updates only the context limit of that port's model."""
+
+    def setUp(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        self.tmp = Path(tempfile.mkdtemp(prefix="llm-serve-sync-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.stub = self.tmp / "stub"
+        self.stub.mkdir()
+        # Stub nvidia-smi whose data file never exists: the query fails (rc 2),
+        # so llm-serve starts without the GPU check (fail open).
+        nvidia = self.stub / "nvidia-smi"
+        nvidia.write_text(NVIDIA_STUB.replace("__DATA__", str(self.tmp / "no-nvidia.csv")))
+        nvidia.chmod(0o755)
+        self.logs = self.tmp / "logs"
+        self.logs.mkdir()
+        # Fake Basalt deepseek binary and python: they print the marker and exit,
+        # so the (non-DRY_RUN) start returns on its own; nothing is left running.
+        self.ds_dir = self.tmp / "basalt-ds-dir"
+        (self.ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = self.ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        self.ds_python = self.tmp / "basalt-ds-python"
+        self.ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        self.ds_python.chmod(0o755)
+        # Temp opencode.json (never the real ~/.config one): llamacpp serves
+        # port_a, llamacpp2 serves port_b, both know deepseek-v4.1-flash;
+        # "other" on port_c has "models": [], a shape jq must never index.
+        self.port_a = free_port()
+        self.port_b = free_port()
+        self.port_c = free_port()
+        self.cfg = self.tmp / "opencode.json"
+        self.cfg.write_text(json.dumps({
+            "model": "llamacpp/qwen3.8-flash-next",
+            "small_model": "llamacpp/qwen3.8-flash-next",
+            "provider": {
+                "llamacpp": {
+                    "options": {"baseURL": f"http://127.0.0.1:{self.port_a}/v1"},
+                    "models": {
+                        "qwen3.8-flash-next": {"limit": {"context": 111}},
+                        "deepseek-v4.1-flash": {"limit": {"context": 111}},
+                    },
+                },
+                "llamacpp2": {
+                    "options": {"baseURL": f"http://127.0.0.1:{self.port_b}/v1"},
+                    "models": {"deepseek-v4.1-flash": {"limit": {"context": 222}}},
+                },
+                "other": {
+                    "options": {"baseURL": f"http://127.0.0.1:{self.port_c}/v1"},
+                    "models": [],
+                },
+            },
+        }, indent=2) + "\n")
+
+    def run_deepseek(self, port, **env):
+        base = {
+            "PATH": f"{self.stub}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "MODELS": str(self.tmp / "models"),
+            "LOG_DIR": str(self.logs),
+            "PORT": str(port),
+            "BASALT_DS_DIR": str(self.ds_dir),
+            "BASALT_DS_PYTHON": str(self.ds_python),
+            "OPENCODE_CONFIG_FILE": str(self.cfg),
+        }
+        base.update(env)
+        return subprocess.run([str(SCRIPT), "deepseek"], capture_output=True,
+                              text=True, timeout=30, env=base)
+
+    def test_opencode_sync_limit_updates_only_that_port(self):
+        out = self.run_deepseek(self.port_b, OPENCODE_SYNC="limit", PARALLEL="2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(MARKER, out.stdout)
+        self.assertIn("opencode: llamacpp2/deepseek-v4.1-flash context -> 716800",
+                      out.stdout)
+        cfg = json.loads(self.cfg.read_text())
+        providers = cfg["provider"]
+        self.assertEqual(providers["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+        self.assertEqual(providers["llamacpp"]["models"]["qwen3.8-flash-next"]["limit"]["context"], 111)
+        self.assertEqual(providers["llamacpp"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 111)
+        self.assertEqual(cfg["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(cfg["small_model"], "llamacpp/qwen3.8-flash-next")
+
+    def test_opencode_sync_limit_no_match(self):
+        before = self.cfg.read_bytes()
+        port = free_port()  # a third port no provider points at
+        out = self.run_deepseek(port, OPENCODE_SYNC="limit", PARALLEL="2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"opencode: no provider on port {port} has "
+                      "'deepseek-v4.1-flash'; context limit not updated.", out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_opencode_sync_limit_bad_provider(self):
+        # Point "other" (whose "models" is []) at the very port being started,
+        # so the jq program must index it and exits 5: under set -e an
+        # unguarded assignment would abort llm-serve before the server starts.
+        cfg = json.loads(self.cfg.read_text())
+        cfg["provider"]["other"]["options"]["baseURL"] = f"http://127.0.0.1:{self.port_b}/v1"
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = self.cfg.read_bytes()
+        out = self.run_deepseek(self.port_b, OPENCODE_SYNC="limit", PARALLEL="2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(MARKER, out.stdout)
+        self.assertIn("cannot read", out.stderr)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_opencode_sync_default_unchanged(self):
+        out = self.run_deepseek(self.port_b, OPENCODE_SYNC="1", PARALLEL="2",
+                                OPENCODE_PROVIDER="llamacpp2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(MARKER, out.stdout)
+        cfg = json.loads(self.cfg.read_text())
+        self.assertEqual(cfg["model"], "llamacpp2/deepseek-v4.1-flash")
+        self.assertEqual(cfg["small_model"], "llamacpp2/deepseek-v4.1-flash")
+        self.assertEqual(cfg["provider"]["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+
+
 if __name__ == "__main__":
     unittest.main()
