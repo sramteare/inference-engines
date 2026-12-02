@@ -865,11 +865,13 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         ds_python = self.tmp / "basalt-ds-python"
         ds_python.write_text("#!/bin/sh\nexit 0\n")
         ds_python.chmod(0o755)
-        model = self.dry_run_config("deepseek", BASALT_DS_DIR=str(ds_dir),
-                                    BASALT_DS_PYTHON=str(ds_python))["models"][0]
+        cfg = self.dry_run_config("deepseek", BASALT_DS_DIR=str(ds_dir),
+                                  BASALT_DS_PYTHON=str(ds_python))
+        model = cfg["models"][0]
         self.assertNotIn("parallel", model)
         self.assertNotIn("kv", model)
         self.assertNotIn("slot-full-context", model)
+        self.assertEqual(cfg["engine"]["max-context"], 716800)
 
     def test_deepseek_parallel_two(self):
         if shutil.which("jq") is None:
@@ -887,7 +889,24 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertEqual(model["parallel"], 2)
         self.assertIs(type(model["parallel"]), int)
         self.assertNotIn("kv", model)
-        self.assertNotIn("slot-full-context", model)
+        self.assertIs(model["slot-full-context"], True)
+
+    def test_deepseek_ctx_override_parallel(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        cfg = self.dry_run_config("deepseek", PARALLEL="2", CTX="524288",
+                                  BASALT_DS_DIR=str(ds_dir),
+                                  BASALT_DS_PYTHON=str(ds_python))
+        self.assertEqual(cfg["engine"]["max-context"], 524288)
+        self.assertIs(cfg["models"][0]["slot-full-context"], True)
 
     def test_invalid_parallel_deepseek(self):
         # deepseek reads PARALLEL too: the same 1-8 check as for qwen, before
@@ -1062,7 +1081,8 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertEqual(second["models"][0]["parallel"], 2)
         self.assertIs(type(second["models"][0]["parallel"]), int)
         self.assertNotIn("kv", second["models"][0])
-        self.assertNotIn("slot-full-context", second["models"][0])
+        self.assertIs(second["models"][0]["slot-full-context"], True)
+        self.assertEqual(second["engine"]["max-context"], 716800)
 
     def test_duo_parallel_two_explicit(self):
         # duo with PARALLEL=2 set explicitly: 2 slots on each server, no note.

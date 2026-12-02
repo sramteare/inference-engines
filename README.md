@@ -84,7 +84,7 @@ so that checkout must stay),
 profiles — and exit; no server, no opencode sync, nothing written to `$LOG_DIR`). Extra arguments after the
 profile go to `llama-server` (or to `maya.py` / `basalt serve`).
 `PARALLEL=N` gives the `qwen` profile N Basalt batch slots (1-8, default 1); above 1 the slots share
-int8 K/V (Basalt rates it lossless for this model) and every slot gets the full context.
+int8 K/V (Basalt rates it lossless for this model) and every slot gets the full context. It also gives the `deepseek` profile N slots (`duo` always runs 2), each with the full context: 716800 tokens (700k) by default.
 `HOST` defaults to `0.0.0.0`, except `qwen`, `deepseek` and `deepseek-maya`
 (the Basalt and Maya profiles),
 which bind to `127.0.0.1` unless `HOST` is set explicitly.
