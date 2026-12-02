@@ -205,7 +205,7 @@ Environment overrides:
   GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer, split or pool, needed when GPUS names two or
                      more cards or is all (default: split for qwen, peer for deepseek); refused when GPUS is a
                      single card; pool (qwen only): a full copy of the model on each card
-  PARALLEL=N         qwen and deepseek: batch slots, 1-8 (default 1); for qwen, above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context; for deepseek, the slots share max-context
+  PARALLEL=N         qwen and deepseek: batch slots, 1-8 (default 1; duo: 2 on each server); for qwen, above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context; for deepseek, the slots share max-context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
                      (default: 16384 for qwen, 2048 for deepseek)
@@ -222,7 +222,9 @@ Environment overrides:
   The CONV_CACHE_* names are shared: a value exported for qwen also applies to deepseek.
   PORT=N             Server port (default: 8000)
   PORT2=N            qwen-pair and duo: port of the second (GPU 1) server (default: PORT+1)
-  PARALLEL2=N        qwen-pair and duo: batch slots of the second (GPU 1) server (default: PARALLEL for qwen-pair, 1 for duo)
+  PARALLEL2=N        qwen-pair and duo: batch slots of the second (GPU 1) server (default: PARALLEL for qwen-pair, 2 for duo)
+                     duo defaults to 2 slots on each server: Qwen with int8 K/V and full context per slot,
+                     DeepSeek's 2 slots share its max-context
   HOST=ADDR          Bind address (default: 0.0.0.0; 127.0.0.1 for qwen, deepseek and deepseek-maya, the Basalt/Maya profiles)
   MODELS=DIR         Models root directory (default: ~/dev/models)
   LOG_DIR=DIR        Log directory (default: ~/dev/engines/logs)
@@ -665,7 +667,14 @@ EOF
     # server, no matter what the caller had set. Each card runs a single-card
     # server, so env -u GPU_MODE drops an inherited mode: Basalt 0.5.7 would
     # refuse a mode on one card, and these configs must never carry a gpu-mode.
-    LLM_SERVE_INSTANCE= GPUS=0 PORT="$PORT" env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
+    # duo defaults to 2 batch slots on each server; an explicitly set PARALLEL
+    # still wins (qwen-pair keeps inheriting PARALLEL, default 1).
+    if [[ "$PROFILE" == duo ]]; then
+      LLM_SERVE_INSTANCE= GPUS=0 PORT="$PORT" PARALLEL="${PARALLEL:-2}" \
+        env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
+    else
+      LLM_SERVE_INSTANCE= GPUS=0 PORT="$PORT" env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
+    fi
     if (( rc != 0 )); then
       return "$rc"
     fi
@@ -673,7 +682,7 @@ EOF
     if [[ "$PROFILE" == duo ]]; then
       # Qwen and deepseek already use separate configs, logs and conversation
       # folders, so the second server needs no LLM_SERVE_INSTANCE here.
-      LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" PARALLEL="${PARALLEL2:-1}" \
+      LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" PARALLEL="${PARALLEL2:-2}" \
         ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
     else
       GPUS=1 PORT="$port2" PARALLEL="${PARALLEL2:-${PARALLEL:-1}}" \
