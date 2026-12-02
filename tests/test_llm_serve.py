@@ -854,6 +854,61 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertIs(type(model["parallel"]), int)
         self.assertIs(model["slot-full-context"], True)
 
+    def test_deepseek_parallel_default(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        model = self.dry_run_config("deepseek", BASALT_DS_DIR=str(ds_dir),
+                                    BASALT_DS_PYTHON=str(ds_python))["models"][0]
+        self.assertNotIn("parallel", model)
+        self.assertNotIn("kv", model)
+        self.assertNotIn("slot-full-context", model)
+
+    def test_deepseek_parallel_two(self):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        model = self.dry_run_config("deepseek", PARALLEL="2", BASALT_DS_DIR=str(ds_dir),
+                                    BASALT_DS_PYTHON=str(ds_python))["models"][0]
+        self.assertEqual(model["parallel"], 2)
+        self.assertIs(type(model["parallel"]), int)
+        self.assertNotIn("kv", model)
+        self.assertNotIn("slot-full-context", model)
+
+    def test_invalid_parallel_deepseek(self):
+        # deepseek reads PARALLEL too: the same 1-8 check as for qwen, before
+        # the GPU wait or any start (also under DRY_RUN).
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        ds_python.chmod(0o755)
+        for bad in ("0", "9", "x", "2 "):
+            for dry in ("0", "1"):
+                out = self.run_serve(free_port(), profile="deepseek", PARALLEL=bad,
+                                     BASALT_DS_DIR=str(ds_dir),
+                                     BASALT_DS_PYTHON=str(ds_python), DRY_RUN=dry)
+                self.assertEqual(out.returncode, 1, f"{bad!r}: {out.stdout}{out.stderr}")
+                self.assertIn("PARALLEL must be a number from 1 to 8", out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+
     def test_invalid_parallel(self):
         basalt_dir = self.tmp / "basalt-dir"
         (basalt_dir / "bin").mkdir(parents=True)
@@ -900,6 +955,8 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertEqual(second["models"][0]["gpu"], "1")
         self.assertNotIn("gpu-mode", second["models"][0])
         self.assertEqual(second["server"]["port"], port + 1)
+        self.assertNotIn("parallel", first["models"][0])
+        self.assertNotIn("parallel", second["models"][0])
         self.assertTrue(
             second["engine"]["conversation-cache-dir"].endswith("qwen-gpu1/conversations"),
             second["engine"].get("conversation-cache-dir"))
@@ -976,6 +1033,99 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         blocks = self.pair_configs(out.stdout)
         self.assertEqual(len(blocks), 2, out.stdout)
         self.assertEqual(blocks[1][1]["server"]["port"], port + 77)
+
+    def test_duo_parallel_two(self):
+        # duo ignores PARALLEL: always 2 slots on each server, plus a note.
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        env = {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}
+        port = free_port()
+        out = self.run_serve(port, profile="duo", DRY_RUN="1",
+                             PARALLEL="3", **env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("duo always runs 2 slots on each server", out.stderr)
+        blocks = self.pair_configs(out.stdout)
+        self.assertEqual(len(blocks), 2, out.stdout)
+        (path1, first), (path2, second) = blocks
+        self.assertTrue(path1.endswith("/basalt-qwen.json"), path1)
+        self.assertEqual(first["models"][0]["parallel"], 2)
+        self.assertEqual(first["models"][0]["kv"], "int8")
+        self.assertTrue(path2.endswith("/basalt-deepseek.json"), path2)
+        self.assertEqual(second["models"][0]["parallel"], 2)
+        self.assertIs(type(second["models"][0]["parallel"]), int)
+        self.assertNotIn("kv", second["models"][0])
+        self.assertNotIn("slot-full-context", second["models"][0])
+
+    def test_duo_parallel_two_explicit(self):
+        # duo with PARALLEL=2 set explicitly: 2 slots on each server, no note.
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        env = {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}
+        port = free_port()
+        out = self.run_serve(port, profile="duo", DRY_RUN="1", PARALLEL="2", **env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("duo always runs 2 slots", out.stderr)
+        blocks = self.pair_configs(out.stdout)
+        self.assertEqual(len(blocks), 2, out.stdout)
+        self.assertEqual(blocks[0][1]["models"][0]["parallel"], 2)
+        self.assertEqual(blocks[0][1]["models"][0]["kv"], "int8")
+        self.assertEqual(blocks[1][1]["models"][0]["parallel"], 2)
+
+    def test_duo_default_two_slots(self):
+        # duo with PARALLEL unset: 2 slots on each server.
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        ds_dir = self.tmp / "basalt-ds-dir"
+        (ds_dir / "bin").mkdir(parents=True)
+        ds_basalt = ds_dir / "bin" / "basalt"
+        ds_basalt.write_text("#!/bin/sh\nexit 0\n")
+        ds_basalt.chmod(0o755)
+        ds_python = self.tmp / "basalt-ds-python"
+        ds_python.write_text("#!/bin/sh\nexit 0\n")
+        ds_python.chmod(0o755)
+        env = {"BASALT_DS_DIR": str(ds_dir), "BASALT_DS_PYTHON": str(ds_python)}
+        port = free_port()
+        out = self.run_serve(port, profile="duo", DRY_RUN="1", **env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        blocks = self.pair_configs(out.stdout)
+        self.assertEqual(len(blocks), 2, out.stdout)
+        (path1, first), (path2, second) = blocks
+        self.assertTrue(path1.endswith("/basalt-qwen.json"), path1)
+        self.assertEqual(first["models"][0]["parallel"], 2)
+        self.assertEqual(first["models"][0]["kv"], "int8")
+        self.assertIs(first["models"][0]["slot-full-context"], True)
+        self.assertTrue(path2.endswith("/basalt-deepseek.json"), path2)
+        self.assertEqual(second["models"][0]["parallel"], 2)
+        self.assertIs(type(second["models"][0]["parallel"]), int)
+        self.assertNotIn("kv", second["models"][0])
+
+    def test_qwen_pair_parallel(self):
+        # qwen-pair: both Qwen servers follow PARALLEL (default 1).
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        port = free_port()
+        out = self.run_serve(port, profile="qwen-pair", DRY_RUN="1", PARALLEL="2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        blocks = self.pair_configs(out.stdout)
+        self.assertEqual(len(blocks), 2, out.stdout)
+        self.assertEqual(blocks[0][1]["models"][0]["parallel"], 2)
+        self.assertEqual(blocks[1][1]["models"][0]["parallel"], 2)
 
     def test_duo_bad_port2(self):
         out = self.run_serve(free_port(), profile="duo", DRY_RUN="1", PORT2="x")
