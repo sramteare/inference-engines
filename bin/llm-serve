@@ -680,10 +680,10 @@ EOF
       # Qwen and deepseek already use separate configs, logs and conversation
       # folders, so the second server needs no LLM_SERVE_INSTANCE here.
       LLM_SERVE_INSTANCE= GPUS=1 PORT="$port2" PARALLEL=2 \
-        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
+        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=limit env -u GPU_MODE "$0" -d deepseek "$@" || rc=$?
     else
       GPUS=1 PORT="$port2" PARALLEL="${PARALLEL:-1}" \
-        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=0 LLM_SERVE_INSTANCE=gpu1 \
+        ALLOW_SHARED_GPU=1 OPENCODE_SYNC=limit LLM_SERVE_INSTANCE=gpu1 \
         env -u GPU_MODE "$0" -d qwen "$@" || rc=$?
     fi
     if (( rc != 0 )); then
@@ -1105,15 +1105,46 @@ EOF
 
   # Point opencode's default model at the profile being started, so new
   # opencode sessions show the model that is actually loaded (with its limits).
-  # Set OPENCODE_SYNC=0 to skip.
+  # Set OPENCODE_SYNC=0 to skip. OPENCODE_SYNC=limit updates only the context
+  # limit of that port's model; duo and qwen-pair use it for their second server.
   sync_opencode() {
     local cfg="${OPENCODE_CONFIG_FILE:-$HOME/.config/opencode/opencode.json}"
-    local provider="${OPENCODE_PROVIDER:-llamacpp}"
-    [[ "${OPENCODE_SYNC:-1}" == 1 && -f "$cfg" ]] || return 0
+    local provider="${OPENCODE_PROVIDER:-llamacpp}" sync="${OPENCODE_SYNC:-1}"
+    [[ ( "$sync" == 1 || "$sync" == limit ) && -f "$cfg" ]] || return 0
     command -v jq >/dev/null 2>&1 || { echo "opencode: jq not found; default model not updated." >&2; return 0; }
 
     local alias="$SYNC_ALIAS" ctx="$SYNC_CTX"
     [[ -n "$alias" ]] || return 0
+
+    if [[ "$sync" == limit ]]; then
+      [[ -n "$ctx" ]] || return 0
+      local matches p tmp
+      if ! matches="$(jq -r --arg m "$alias" --arg port "$PORT" '
+          (.provider // {}) | to_entries[]
+          | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+          | select(.value.models[$m]) | .key' "$cfg")"; then
+        echo "opencode: cannot read $cfg; context limit not updated." >&2
+        return 0
+      fi
+      if [[ -z "$matches" ]]; then
+        echo "opencode: no provider on port $PORT has '$alias'; context limit not updated."
+        return 0
+      fi
+      tmp="$(mktemp "$cfg.XXXXXX")"
+      if jq --arg m "$alias" --arg port "$PORT" --arg ctx "$ctx" '
+            .provider |= map_values(
+              if ((.options.baseURL // "") | contains(":" + $port + "/")) and .models[$m]
+              then .models[$m].limit.context = ($ctx | tonumber) else . end)' "$cfg" >"$tmp"; then
+        cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
+        while read -r p; do
+          echo "opencode: $p/$alias context -> $ctx"
+        done <<< "$matches"
+      else
+        rm -f "$tmp"
+        echo "opencode: failed to update $cfg" >&2
+      fi
+      return 0
+    fi
 
     local base
     base="$(jq -r --arg p "$provider" '.provider[$p].options.baseURL // ""' "$cfg")"
