@@ -194,7 +194,7 @@ Flags / Subcommands:
 
 Environment overrides:
   SPEC=1|0           Enable (1, default) or disable (0) speculative decoding (MTP / DSpark)
-  CTX=N              Override context window size (default: 262144 qwen, 524288 deepseek / deepseek-maya)
+  CTX=N              Override context window size (default: 262144 qwen, 716800 deepseek, every slot; 524288 deepseek-maya)
   VISION=MODE        Image input. qwen: dynamic (default; encoder in pinned RAM, on the GPU only for
                      requests with pictures, no VRAM at rest), cpu, off, or a GPU number.
                      deepseek: dynamic (default; the encoder runs on the GPU for requests with pictures,
@@ -205,7 +205,7 @@ Environment overrides:
   GPU_MODE=MODE      qwen and deepseek: multi-GPU mode, peer, split or pool, needed when GPUS names two or
                      more cards or is all (default: split for qwen, peer for deepseek); refused when GPUS is a
                      single card; pool (qwen only): a full copy of the model on each card
-  PARALLEL=N         qwen and deepseek: batch slots, 1-8 (default 1; duo: always 2 on each server); for qwen, above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context; for deepseek, the slots share max-context
+  PARALLEL=N         qwen and deepseek: batch slots, 1-8 (default 1; duo: always 2 on each server); for qwen, above 1 uses int8 K/V (Basalt rates it lossless for this model) and gives every slot the full context; for deepseek, every slot gets the full context
   CONV_CACHE_MIB=N   qwen and deepseek: Basalt conversation cache RAM budget, MiB; parked conversations
                      are kept in host RAM, not VRAM; 0 turns the RAM tier off
                      (default: 16384 for qwen, 2048 for deepseek)
@@ -962,7 +962,7 @@ EOF
       # Runs from BASALT_DS_DIR (MXFP4/IQ3_S expert support BASALT_DIR lacks),
       # server started with --python BASALT_DS_PYTHON (default: BASALT_DIR's .venv).
       # vision is the image encoder, dynamic by default.
-      local ctx="${CTX:-524288}"
+      local ctx="${CTX:-716800}"
       [[ -n "$HOST_SET" ]] || HOST="127.0.0.1"
       CONFIG="$LOG_DIR/basalt-deepseek.json"
       if [[ ! -x "$BASALT_DS_DIR/bin/basalt" ]]; then
@@ -992,7 +992,7 @@ EOF
         '{version: 2,
           models: [{alias: "deepseek-v4.1-flash", model: $model, gpu: $gpus}
                    + (if $gpu_mode != "" then {"gpu-mode": $gpu_mode} else {} end)
-                   + (if $parallel > 1 then {parallel: $parallel} else {} end)],
+                   + (if $parallel > 1 then {parallel: $parallel, "slot-full-context": true} else {} end)],
           engine: ({"max-context": $ctx, "vram-reserve-mib": $rsv, "answer-room": 0,
                     vision: (if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end)}
                    + (if $spec == 0 then {spec: 0} else {} end)
@@ -1005,8 +1005,8 @@ EOF
       RUN_CWD="$BASALT_DS_DIR"
       CMD=("$BASALT_DS_DIR/bin/basalt" serve --config "$CONFIG" --python "$BASALT_DS_PYTHON" "$@")
       SYNC_ALIAS="deepseek-v4.1-flash"
-      # Basalt divides max-context between the batch slots: opencode sees ctx/PARALLEL.
-      SYNC_CTX="$(( ctx / PARALLEL ))"
+      # slot-full-context: every slot holds the full max-context, so opencode sees ctx.
+      SYNC_CTX="$ctx"
       ;;
     deepseek-maya)
       # DeepSeek-V4.1-Flash-1017 UD-Q2_K_XL on the Project Maya engine.
