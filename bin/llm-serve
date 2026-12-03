@@ -51,6 +51,37 @@ nvsmi() {  # nvidia-smi, guarded by a timeout when coreutils' timeout exists
     nvidia-smi "$@"
   fi
 }
+
+# The conversation-cache defaults, per model, in one place: Qwen parks a few big
+# conversations, DeepSeek many small ones. The router profile serves both models, so
+# it asks for both sets instead of repeating the numbers. Prints "<mib> <slots>
+# <min-tokens> <disk-mib>", in MiB / slots / tokens / MiB.
+conv_cache_defaults() {  # $1 qwen|deepseek
+  case "$1" in
+    qwen) echo "16384 4 32768 65536" ;;
+    *) echo "2048 16 8192 16384" ;;
+  esac
+}
+# What one model gets when the caller named only some of them: the value that was
+# set, the default for the rest. Used by the router after the values were validated;
+# conv_cache_apply is the one that keeps an empty value for that check to see.
+conv_cache_effective() {  # $1 qwen|deepseek
+  local mib slots min_tokens disk_mib
+  read -r mib slots min_tokens disk_mib <<< "$(conv_cache_defaults "$1")"
+  [[ -n "$CONV_CACHE_MIB_SET" ]] && mib="$CONV_CACHE_MIB"
+  [[ -n "$CONV_CACHE_SLOTS_SET" ]] && slots="$CONV_CACHE_SLOTS"
+  [[ -n "$CONV_CACHE_MIN_TOKENS_SET" ]] && min_tokens="$CONV_CACHE_MIN_TOKENS"
+  [[ -n "$CONV_CACHE_DISK_MIB_SET" ]] && disk_mib="$CONV_CACHE_DISK_MIB"
+  echo "$mib $slots $min_tokens $disk_mib"
+}
+conv_cache_apply() {  # $1 qwen|deepseek: fill the four CONV_CACHE_* knobs the caller left unset
+  local mib slots min_tokens disk_mib
+  read -r mib slots min_tokens disk_mib <<< "$(conv_cache_defaults "$1")"
+  [[ -n "$CONV_CACHE_MIB_SET" ]] || CONV_CACHE_MIB="$mib"
+  [[ -n "$CONV_CACHE_SLOTS_SET" ]] || CONV_CACHE_SLOTS="$slots"
+  [[ -n "$CONV_CACHE_MIN_TOKENS_SET" ]] || CONV_CACHE_MIN_TOKENS="$min_tokens"
+  [[ -n "$CONV_CACHE_DISK_MIB_SET" ]] || CONV_CACHE_DISK_MIB="$disk_mib"
+}
 # GPU-holding binaries we manage. Ownership is decided only by this exact
 # executable name: cmdlines can mention these names in unrelated arguments.
 readonly -a GPU_SERVER_NAMES=(maya-ds4 llama-server basalt basalt-bench)
@@ -134,6 +165,9 @@ trap 'cleanup_config_tmp; trap - TERM; kill -TERM $$' TERM
 main() {
   # Not `local`: that would hide the environment overrides documented below.
   local ENGINES DAEMON RUN_CWD CONFIG SYNC_ALIAS SYNC_CTX
+  # Aliases other than SYNC_ALIAS that share the port being started, with their
+  # own context limit (the router puts three of them on one server).
+  local -a SYNC_EXTRA_ALIASES=() SYNC_EXTRA_CTXS=()
   ENGINES="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
   MODELS="${MODELS:-$HOME/dev/models}"
   LLAMA_BIN="${LLAMA_BIN:-$ENGINES/llama.cpp/build/bin/llama-server}"
@@ -159,6 +193,7 @@ main() {
   BASALT_DIR="${BASALT_DIR:-$HOME/dev/basalt-builds/basalt-main}"
   BASALT_DS_DIR="${BASALT_DS_DIR:-$HOME/dev/basalt-builds/basalt-main}"
   BASALT_DS_PYTHON="${BASALT_DS_PYTHON:-$BASALT_DIR/.venv/bin/python}"
+  BASALT_ROUTER_DIR="${BASALT_ROUTER_DIR:-$HOME/dev/basalt-builds/basalt-062}"
   DAEMON=0
 
   usage() {
@@ -168,6 +203,7 @@ Usage:
   llm-serve --status [--port N]       One-shot server & GPU status snapshot
   llm-serve --stats  [--port N]       Live dashboard: every running server, or one with --port
   llm-serve --stop   [port]           Stop running server instance(s)
+  llm-serve load <model>              Ask a running router which entry to have loaded
   llm-serve --list                    List available model profiles
   llm-serve -h | --help               Show this help message
 
@@ -180,6 +216,12 @@ Profiles:
   qwen-basalt / deepseek-basalt  aliases of qwen / deepseek
   qwen-pair       Qwen on each card: GPU 0 on PORT, GPU 1 on PORT2 (default PORT+1); needs -d
   duo             Qwen on GPU 0 at PORT, DeepSeek on GPU 1 at PORT2 (default PORT+1); needs -d; 2 slots on each server
+  router          Both models in one Basalt server on one port: DeepSeek once, with image input
+                  always on (VISION; the GPU test showed it costs DeepSeek no speed), and Qwen twice -
+                  encoder off, and on under a -vision alias. One entry is loaded at a time and the
+                  others are parked in RAM with their conversations, so a request's "model" field
+                  picks both the entry and image input, and every switch is a swap that keeps
+                  conversations apart. Switch ahead of a request with llm-serve load <model>; needs -d
 
 Flags / Subcommands:
   -d                Run server in background (logs to $LOG_DIR/llama-<profile>.log)
@@ -189,16 +231,22 @@ Flags / Subcommands:
   --stop,   stop    Stop running server(s): llama-server, Maya, Basalt (optionally filtered
                     by port). Pid files are verified (start time + cmdline) before anything
                     is signalled; servers are stopped by session, engine children included.
+  load <model>      Ask the router on PORT which of its entries to have loaded, and print its
+                    reply (Basalt POST /v1/load), so the next request does not wait for the swap
   --list,   list    List available profiles
   -h, --help, help  Show this help message
 
 Environment overrides:
   SPEC=1|0           Enable (1, default) or disable (0) speculative decoding (MTP / DSpark)
-  CTX=N              Override context window size (default: 262144 qwen, 716800 deepseek, every slot; 524288 deepseek-maya)
+  CTX=N              Override context window size (default: 262144 qwen, 716800 deepseek, every slot; 524288 deepseek-maya;
+                     router ignores it: each of its entries takes the context of its model, from
+                     ROUTER_DS_CTX or ROUTER_QWEN_CTX)
   VISION=MODE        Image input. qwen: dynamic (default; encoder in pinned RAM, on the GPU only for
                      requests with pictures, no VRAM at rest), cpu, off, or a GPU number.
                      deepseek: dynamic (default; the encoder runs on the GPU for requests with pictures,
                      at the cost of about one expert per layer of GPU cache), cpu, off or a GPU number.
+                     router: the same values as qwen, for the DeepSeek entry and the Qwen -vision entry;
+                     the Qwen alias without -vision always runs with the encoder off.
                      deepseek-maya: on / dynamic (default, both mean on) or off. Other profiles ignore it.
   GPUS=LIST          qwen and deepseek: the cards Basalt uses, nvidia-smi numbers, the first is the
                      main card (default: 0 for qwen, 0,1 for deepseek); 0 = one card; all = every visible card.
@@ -219,10 +267,13 @@ Environment overrides:
                      qwen and deepseek: conversation cache disk budget, MiB; the disk tier spills to
                      host disk, not VRAM, and also keeps conversations across server restarts;
                      0 turns the disk tier off (default: 65536 for qwen, 16384 for deepseek)
-  The CONV_CACHE_* names are shared: a value exported for qwen also applies to deepseek.
+   The CONV_CACHE_* names are shared: a value exported for qwen also applies to deepseek and router
+                      (router per model: an explicit value is written in all three entries, and a knob you
+                      leave unset keeps that model's own default there, so DeepSeek and Qwen keep their own
+                      budgets; nothing about the conversation cache goes under engine).
   PORT=N             Server port (default: 8000)
   PORT2=N            qwen-pair and duo: port of the second (GPU 1) server (default: PORT+1)
-  HOST=ADDR          Bind address (default: 0.0.0.0; 127.0.0.1 for qwen, deepseek and deepseek-maya, the Basalt/Maya profiles)
+  HOST=ADDR          Bind address (default: 0.0.0.0; 127.0.0.1 for qwen, deepseek, deepseek-maya and router, the Basalt/Maya profiles)
   MODELS=DIR         Models root directory (default: ~/dev/models)
   LOG_DIR=DIR        Log directory (default: ~/dev/engines/logs)
   VRAM_RESERVE_MIB=N VRAM left free for the desktop, MiB (default: 3072)
@@ -236,8 +287,35 @@ Environment overrides:
                      Basalt main (0.5.7 or later, includes PR #481)
   BASALT_DS_PYTHON=P Python running the BASALT_DS_DIR server (default: $BASALT_DIR/.venv/bin/python;
                      the default build's .venv links to ~/dev/basalt-src/.venv, so keep that checkout)
+  BASALT_ROUTER_DIR=DIR
+                     Basalt build the router profile runs (default: ~/dev/basalt-builds/basalt-062):
+                     the build whose router serves several models from one version 2 config
+  ROUTER_DS_GPUS=LIST
+                     router: the cards Basalt uses for the DeepSeek entry, nvidia-smi numbers with the
+                     first as the main card (like 0 or 0,1), or all; gpu-mode split is written when the
+                     list has two or more cards (default: every card nvidia-smi lists; refused, with no
+                     fallback card, when nvidia-smi cannot answer and the variable is unset)
+  ROUTER_QWEN_GPUS=LIST
+                     router: the cards for both Qwen entries, same form (default: the first card
+                     nvidia-smi lists); a VISION card number must be a card of the entry it decodes
+                     pictures for, so it must be in both lists
+  ROUTER_DS_PARALLEL=N
+                     router: DeepSeek batch slots, 1-8 (default 3); its Qwen model always runs 2, and
+                     PARALLEL is not read by this profile
+  ROUTER_DS_CTX=N    router: DeepSeek max-context, and the context limit opencode is given for its
+                     entry (default: 716800)
+  ROUTER_QWEN_CTX=N  router: Qwen max-context, and the context limit opencode is given for both
+                     of its aliases (default: 262144)
+  MODEL_CACHE_MIB=N  router: MiB of RAM that parks the entry the router switched away from, with
+                     its conversations, so switching back does not read it from disk again; 0
+                     turns it off. Default: half of the machine's RAM (MemTotal/2) - the other half
+                     stays for the running model's RAM experts and its conversation cache. Basalt
+                     does not park a model bigger than the budget: it reloads it, and its
+                     conversations come back from the disk cache.
+  IDLE_SLEEP_S=N     router: value of the Basalt idle-sleep option (a model setting, written under
+                     engine), seconds; 0 turns it off (default: 0)
   DRY_RUN=1          Print the full launch command (plus the generated config for
-                     qwen / deepseek / deepseek-maya) and exit (no server, no opencode sync, nothing
+                     qwen / deepseek / deepseek-maya / router) and exit (no server, no opencode sync, nothing
                      written to LOG_DIR)
   GPU_WAIT_S=N       Seconds to wait for another of our servers to release GPU
                      memory before refusing to start (default: 60). Counts any
@@ -465,6 +543,7 @@ EOF
           engine="basalt"; elabel="Basalt"
           case "$cmd" in
             *basalt-deepseek.json*) profile="deepseek" ;;
+            *basalt-router.json*) profile="router" ;;
             *) profile="qwen" ;;
           esac
           ;;
@@ -496,6 +575,45 @@ EOF
     done
   }
 
+  # Ask a running router to load one of its models now (Basalt POST /v1/load),
+  # so the swap does not delay the first request that asks for it. The reply is
+  # printed as it comes back. The model goes into a JSON body, so it must be a
+  # plain alias: a quote or a space would corrupt it.
+  do_load() {
+    local model="${1:-}"
+    if [[ -z "$model" ]]; then
+      echo "Usage: llm-serve load <model>   (one of the aliases in $LOG_DIR/basalt-router.json)" >&2
+      return 1
+    fi
+    if [[ ! "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+      echo "llm-serve: load: <model> must be a model alias like qwen3.8-flash-next (got: $model)" >&2
+      return 1
+    fi
+    # Same PORT check as the launch path: PORT goes straight into the request URL,
+    # so it is checked before anything is built.
+    if [[ ! "$PORT" =~ ^[0-9]+$ ]]; then
+      echo "llm-serve: load: PORT must be a number (got: $PORT)" >&2
+      return 1
+    fi
+    if (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+      echo "llm-serve: load: PORT must be between 1 and 65535 (got: $PORT)" >&2
+      return 1
+    fi
+    # -m: a router that is not there must not hang this command.
+    # --fail-with-body: without it a 404 (no such model) or a 503 (nothing loaded
+    # yet) exits 0 and looks like a swap that happened; with it curl exits 22 and
+    # still prints the server's own reason.
+    local -a LOAD_CMD=(curl -sS --fail-with-body -m 10 -X POST "http://127.0.0.1:$PORT/v1/load"
+                       -H 'Content-Type: application/json' --data "{\"model\": \"$model\"}")
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then
+      printf '%q ' "${LOAD_CMD[@]}"   # shell-quoted, so the line can be pasted back
+      printf '\n'
+      return 0
+    fi
+    command -v curl >/dev/null 2>&1 || { echo "load: curl not found; cannot reach the router." >&2; return 1; }
+    "${LOAD_CMD[@]}"
+  }
+
   if [[ "${1:-}" == "-d" ]]; then
     DAEMON=1
     shift
@@ -516,12 +634,26 @@ EOF
       echo "  qwen-basalt / deepseek-basalt  aliases of qwen / deepseek"
       echo "  qwen-pair       Qwen on each card: GPU 0 on PORT, GPU 1 on PORT2 (default PORT+1); needs -d"
       echo "  duo             Qwen on GPU 0 at PORT, DeepSeek on GPU 1 at PORT2 (default PORT+1); needs -d; 2 slots on each server"
+      echo "  router          Both models in one Basalt server on one port: DeepSeek once with image input"
+      echo "                  on, Qwen twice (encoder off, and on under a -vision alias); one entry loaded,"
+      echo "                  the rest parked in RAM with their conversations, so the request's model picks"
+      echo "                  image input too; needs -d; llm-serve load <model> asks for a swap ahead of it"
       return 0
       ;;
     --stop|stop)
       shift
       do_stop "${1:-}"
       return 0
+      ;;
+    # router only: ask the router on PORT which model to have loaded, and print
+    # its reply. Extra args after the model are ignored. The exit status is the
+    # request's own: a router that was not there must not look like a swap that
+    # happened.
+    --load|load)
+      shift
+      local load_rc=0
+      do_load "$@" || load_rc=$?
+      return "$load_rc"
       ;;
     --status|status)
       shift
@@ -597,7 +729,7 @@ EOF
   # fails instantly, not after GPU_WAIT_S. Keep this list in sync with the
   # profile case below.
   case "$PROFILE" in
-    qwen|qwen-pair|duo|deepseek|deepseek-maya|qwen-llama|deepseek-llama) ;;
+    qwen|qwen-pair|duo|deepseek|deepseek-maya|qwen-llama|deepseek-llama|router) ;;
     *)
       echo "Unknown profile or flag: $PROFILE (try: llm-serve --help)" >&2
       return 1
@@ -691,14 +823,87 @@ EOF
     fi
     return "$rc"
   fi
-  # Only qwen, deepseek and deepseek-maya read VISION; check it here so a typo
-  # also fails before the GPU wait. Maya's --vision is a plain on/off switch.
+  # router runs one Basalt server that holds both models and loads one at a
+  # time, so it must go to the background like duo: a foreground router would
+  # own the terminal while the model a request asks for is still being swapped
+  # in. Check it, and every router setting, before anything starts (also under
+  # DRY_RUN), so a bad value fails fast instead of reaching Basalt.
+  if [[ "$PROFILE" == router ]]; then
+    if (( ! DAEMON )) && [[ "${DRY_RUN:-0}" != 1 ]]; then
+      echo "llm-serve: $PROFILE runs one background server for both models: use llm-serve -d $PROFILE" >&2
+      return 1
+    fi
+    ROUTER_DS_PARALLEL="${ROUTER_DS_PARALLEL:-3}"
+    ROUTER_DS_CTX="${ROUTER_DS_CTX:-716800}"
+    ROUTER_QWEN_CTX="${ROUTER_QWEN_CTX:-262144}"
+    IDLE_SLEEP_S="${IDLE_SLEEP_S:-0}"
+    # Half of the machine's RAM parks the entry that was switched away from; the
+    # other half stays for the running model's RAM experts and its conversation
+    # cache. Basalt shuts down any model whose parked size exceeds the budget, so
+    # a model bigger than half the RAM is simply not parked: it reloads, and its
+    # conversations come back from the disk cache. MemTotal is in kB, so the MiB
+    # half is kB / 1024 / 2, rounded down. LLM_SERVE_MEMINFO is a test hook for
+    # /proc/meminfo, nothing else.
+    if [[ -z "${MODEL_CACHE_MIB:-}" ]]; then
+      local mem_kb
+      mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' "${LLM_SERVE_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)"
+      if [[ ! "$mem_kb" =~ ^[1-9][0-9]*$ ]]; then
+        echo "llm-serve: router: no MemTotal in ${LLM_SERVE_MEMINFO:-/proc/meminfo}: set MODEL_CACHE_MIB (MiB to park the switched-away entry)" >&2
+        return 1
+      fi
+      MODEL_CACHE_MIB=$(( mem_kb / 1024 / 2 ))
+    fi
+    # DeepSeek slots: Basalt accepts 1 to 8 batch slots (the Qwen entry always
+    # runs 2). Both contexts and the idle timeout feed jq --argjson, so a
+    # non-number would kill the config writer rather than be reported here; no
+    # leading zeros and at most 9 digits, like the CONV_CACHE_* knobs.
+    if [[ ! "$ROUTER_DS_PARALLEL" =~ ^[1-8]$ ]]; then
+      echo "llm-serve: router: ROUTER_DS_PARALLEL must be a number from 1 to 8 (got: $ROUTER_DS_PARALLEL)" >&2
+      return 1
+    fi
+    if [[ ! "$ROUTER_DS_CTX" =~ ^[1-9][0-9]{0,8}$ ]]; then
+      echo "llm-serve: router: ROUTER_DS_CTX must be a positive integer of at most 9 digits (got: $ROUTER_DS_CTX)" >&2
+      return 1
+    fi
+    if [[ ! "$ROUTER_QWEN_CTX" =~ ^[1-9][0-9]{0,8}$ ]]; then
+      echo "llm-serve: router: ROUTER_QWEN_CTX must be a positive integer of at most 9 digits (got: $ROUTER_QWEN_CTX)" >&2
+      return 1
+    fi
+    # 0 turns the RAM parking tier off; anything else must park at least 1 MiB.
+    if [[ ! "$MODEL_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+      echo "llm-serve: router: MODEL_CACHE_MIB must be 0 (off) or a positive integer of at most 9 digits (got: $MODEL_CACHE_MIB)" >&2
+      return 1
+    fi
+    if [[ ! "$IDLE_SLEEP_S" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+      echo "llm-serve: router: IDLE_SLEEP_S must be 0 (off) or a positive integer of at most 9 digits (got: $IDLE_SLEEP_S)" >&2
+      return 1
+    fi
+    # Which card each entry gets is a machine question, so both may stay unset and
+    # the router case below asks nvidia-smi. A value that was given is checked here,
+    # with the rest: a typo would otherwise wait out the GPU wait, up to GPU_WAIT_S
+    # of it, before anyone reads it, and would leave LOG_DIR behind on the way.
+    local ds_gpus_set="${ROUTER_DS_GPUS+set}" qw_gpus_set="${ROUTER_QWEN_GPUS+set}"
+    if [[ -n "$ds_gpus_set" && ! "$ROUTER_DS_GPUS" =~ ^(all|[0-9]+(,[0-9]+)*)$ ]]; then
+      echo "llm-serve: router: ROUTER_DS_GPUS must be all or card numbers like 0 or 0,1 (got: $ROUTER_DS_GPUS)" >&2
+      return 1
+    fi
+    if [[ -n "$qw_gpus_set" && ! "$ROUTER_QWEN_GPUS" =~ ^(all|[0-9]+(,[0-9]+)*)$ ]]; then
+      echo "llm-serve: router: ROUTER_QWEN_GPUS must be all or card numbers like 0 or 0,1 (got: $ROUTER_QWEN_GPUS)" >&2
+      return 1
+    fi
+  fi
+  # Only qwen, deepseek, deepseek-maya and router read VISION; check it here so a
+  # typo also fails before the GPU wait. Maya's --vision is a plain on/off switch.
   if [[ "$PROFILE" == qwen && ! "$VISION" =~ ^(off|dynamic|cpu|[0-9]+)$ ]]; then
     echo "llm-serve: VISION must be off, dynamic, cpu or a GPU number (got: $VISION)" >&2
     return 1
   fi
   if [[ "$PROFILE" == deepseek && ! "$VISION" =~ ^(off|dynamic|cpu|[0-9]+)$ ]]; then
     echo "llm-serve: deepseek: VISION must be off, dynamic, cpu or a GPU number (got: $VISION)" >&2
+    return 1
+  fi
+  if [[ "$PROFILE" == router && ! "$VISION" =~ ^(off|dynamic|cpu|[0-9]+)$ ]]; then
+    echo "llm-serve: router: VISION must be off, dynamic, cpu or a GPU number (got: $VISION)" >&2
     return 1
   fi
   if [[ "$PROFILE" == deepseek-maya && ! "$VISION" =~ ^(on|dynamic|off)$ ]]; then
@@ -775,44 +980,35 @@ EOF
     fi
   fi
   # Conversation cache defaults are per-profile; an explicitly set value (even
-  # an empty one, refused below) wins for either profile.
+  # an empty one, refused below) wins for either profile. router starts from the
+  # qwen values for its own engine block; the per-entry budgets are its own case.
   case "$PROFILE" in
-    qwen)
-      [[ -n "$CONV_CACHE_MIB_SET" ]] || CONV_CACHE_MIB=16384
-      [[ -n "$CONV_CACHE_MIN_TOKENS_SET" ]] || CONV_CACHE_MIN_TOKENS=32768
-      [[ -n "$CONV_CACHE_DISK_MIB_SET" ]] || CONV_CACHE_DISK_MIB=65536
-      [[ -n "$CONV_CACHE_SLOTS_SET" ]] || CONV_CACHE_SLOTS=4
-      ;;
-    deepseek)
-      [[ -n "$CONV_CACHE_MIB_SET" ]] || CONV_CACHE_MIB=2048
-      [[ -n "$CONV_CACHE_MIN_TOKENS_SET" ]] || CONV_CACHE_MIN_TOKENS=8192
-      [[ -n "$CONV_CACHE_DISK_MIB_SET" ]] || CONV_CACHE_DISK_MIB=16384
-      [[ -n "$CONV_CACHE_SLOTS_SET" ]] || CONV_CACHE_SLOTS=16
-      ;;
+    qwen|router) conv_cache_apply qwen ;;
+    deepseek) conv_cache_apply deepseek ;;
   esac
-  # Only qwen and deepseek read the Basalt conversation cache knobs; validate them
-  # like VISION, before the GPU wait and any start, so a typo fails fast (also
-  # under DRY_RUN).
+  # Only qwen, deepseek and router read the Basalt conversation cache knobs;
+  # validate them like VISION, before the GPU wait and any start, so a typo
+  # fails fast (also under DRY_RUN).
   # No leading zeros and at most 9 digits: Basalt only refuses out-of-range values at engine start.
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$CONV_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek || "$PROFILE" == router ) && ! "$CONV_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     echo "llm-serve: CONV_CACHE_MIB must be a non-negative integer of at most 9 digits (got: $CONV_CACHE_MIB)" >&2
     return 1
   fi
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$CONV_CACHE_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek || "$PROFILE" == router ) && ! "$CONV_CACHE_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     echo "llm-serve: CONV_CACHE_MIN_TOKENS must be a non-negative integer of at most 9 digits (got: $CONV_CACHE_MIN_TOKENS)" >&2
     return 1
   fi
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$CONV_CACHE_DISK_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek || "$PROFILE" == router ) && ! "$CONV_CACHE_DISK_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     echo "llm-serve: CONV_CACHE_DISK_MIB must be a non-negative integer of at most 9 digits (got: $CONV_CACHE_DISK_MIB)" >&2
     return 1
   fi
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && ! "$CONV_CACHE_SLOTS" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek || "$PROFILE" == router ) && ! "$CONV_CACHE_SLOTS" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
     echo "llm-serve: CONV_CACHE_SLOTS must be a non-negative integer of at most 9 digits (got: $CONV_CACHE_SLOTS)" >&2
     return 1
   fi
   # Launcher rule: 0 slots would silently turn the RAM tier off (Basalt only warns on qwen);
   # use CONV_CACHE_MIB=0 for that. Skipped when the RAM tier is off anyway.
-  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek ) && "$CONV_CACHE_MIB" != 0
+  if [[ ( "$PROFILE" == qwen || "$PROFILE" == deepseek || "$PROFILE" == router ) && "$CONV_CACHE_MIB" != 0
          && "$CONV_CACHE_SLOTS" == 0 ]]; then
     echo "llm-serve: CONV_CACHE_SLOTS must be at least 1 (got: $CONV_CACHE_SLOTS)" >&2
     return 1
@@ -823,6 +1019,7 @@ EOF
   [[ "${DRY_RUN:-0}" == 1 ]] || mkdir -p "$LOG_DIR"
   local -a ARGS=() CMD=()
   RUN_CWD="" CONFIG="" CONFIG_TMP="" SYNC_ALIAS="" SYNC_CTX=""
+  SYNC_EXTRA_ALIASES=() SYNC_EXTRA_CTXS=()
 
   # Fail fast on a busy port, before spending up to GPU_WAIT_S waiting for the
   # GPU: the holder there is often the very server occupying this port.
@@ -1097,6 +1294,158 @@ EOF
       SYNC_ALIAS="qwen3.8-flash-next"
       SYNC_CTX="$ctx"
       ;;
+    router)
+      # Both models in one Basalt router config (version 2) as three entries.
+      # DeepSeek is one entry with its image encoder always on (VISION, default
+      # dynamic): the GPU test measured the same t/s with and without it, so a
+      # second entry bought nothing and each switch between the two cost a full
+      # 24-34 s reload. Qwen stays a pair: encoder off under the plain alias, on
+      # under the -vision alias. A request picks the entry with its "model" field.
+      # One entry is loaded at a time and model-cache-mib parks the one it switched
+      # away from in host RAM together with its conversations, so a switch is a
+      # swap, not a reload. The first entry is the one loaded at start. DeepSeek
+      # keeps both cards, Qwen card 0. The two Qwen entries read one pack file, so
+      # the vision entry gets its own conversation-cache-dir: Basalt refuses two
+      # entries sharing one cache directory at start. It also refuses one pack file
+      # under two entries, because every entry is served under its alias *and*
+      # under the base name of its model file - so the vision entry reads the Qwen
+      # pack through a symlink of its own, next to that cache directory: Basalt
+      # does not resolve symlinks in model paths. No slot-full-context on any
+      # entry: Basalt 0.6.0 removed it, and on 0.6.x every parallel slot can use
+      # the whole max-context by itself.
+      [[ -n "$HOST_SET" ]] || HOST="127.0.0.1"
+      CONFIG="$LOG_DIR/basalt-router.json"
+      if [[ ! -x "$BASALT_ROUTER_DIR/bin/basalt" ]]; then
+        echo "router: not found: $BASALT_ROUTER_DIR/bin/basalt (set BASALT_ROUTER_DIR)" >&2
+        return 1
+      fi
+      # Which cards each entry gets is a machine question, so the default comes from
+      # the machine: DeepSeek spans every card it can see, Qwen stays on the first
+      # one. An explicit value won and was already checked with the other router
+      # settings, before the GPU wait.
+      if [[ -z "$ds_gpus_set" || -z "$qw_gpus_set" ]]; then
+        local card_list=""
+        if ! card_list="$(nvsmi --query-gpu=index --format=csv,noheader 2>/dev/null \
+                          | awk 'NF { printf "%s%s", (n++ ? "," : ""), $1 } END { if (n) print "" }')"; then
+          card_list=""
+        fi
+        [[ -n "$ds_gpus_set" ]] || ROUTER_DS_GPUS="$card_list"
+        [[ -n "$qw_gpus_set" ]] || ROUTER_QWEN_GPUS="${card_list%%,*}"
+      fi
+      # No silent fallback card: when nvidia-smi cannot answer, the caller says.
+      local gpus_missing=""
+      [[ -n "${ROUTER_DS_GPUS:-}" ]] || gpus_missing="ROUTER_DS_GPUS"
+      [[ -n "${ROUTER_QWEN_GPUS:-}" ]] || gpus_missing="${gpus_missing:+$gpus_missing and }ROUTER_QWEN_GPUS"
+      if [[ -n "$gpus_missing" ]]; then
+        echo "llm-serve: router: nvidia-smi listed no cards: set $gpus_missing (card numbers like 0,1, or all)" >&2
+        return 1
+      fi
+      # gpu-mode spans cards: written only when DeepSeek really gets two or more
+      # (all counts, the machine decides how many that is); one card takes no mode.
+      ROUTER_DS_GPU_MODE=""
+      if [[ "$ROUTER_DS_GPUS" == all || "$ROUTER_DS_GPUS" == *,* ]]; then
+        ROUTER_DS_GPU_MODE="split"
+      fi
+      # A card number with a leading zero names the same card, so compare and write
+      # the number itself: 01 is 1, and base 10 keeps 08 and 09 out of octal trouble.
+      if [[ "$VISION" =~ ^[0-9]{1,9}$ ]]; then
+        VISION="$(( 10#$VISION ))"
+      fi
+      # A VISION card number names the card that decodes the pictures, so it has to
+      # be a card of every entry that carries VISION: the DeepSeek one and the Qwen
+      # -vision one. all cannot be checked from here, so it is taken on trust.
+      if [[ "$VISION" =~ ^[0-9]+$ ]]; then
+        if [[ "$ROUTER_DS_GPUS" != all && ",$ROUTER_DS_GPUS," != *",$VISION,"* ]]; then
+          echo "llm-serve: router: VISION=$VISION must name a card of the DeepSeek entry (ROUTER_DS_GPUS=$ROUTER_DS_GPUS)" >&2
+          return 1
+        fi
+        if [[ "$ROUTER_QWEN_GPUS" != all && ",$ROUTER_QWEN_GPUS," != *",$VISION,"* ]]; then
+          echo "llm-serve: router: VISION=$VISION must name a card of the Qwen -vision entry (ROUTER_QWEN_GPUS=$ROUTER_QWEN_GPUS)" >&2
+          return 1
+        fi
+      fi
+      # What each entry gets: the CONV_CACHE_* the caller named, and that model's own
+      # default for the rest (DeepSeek's numbers in its entry, Qwen's in its two), so
+      # every entry carries a budget that fits it. Nothing goes under engine: Basalt
+      # reads a model entry's own engine flags, and one shared value would give
+      # DeepSeek Qwen's slots or the other way round.
+      local ds_cc_mib ds_cc_slots ds_cc_min ds_cc_disk qw_cc_mib qw_cc_slots qw_cc_min qw_cc_disk
+      read -r ds_cc_mib ds_cc_slots ds_cc_min ds_cc_disk <<< "$(conv_cache_effective deepseek)"
+      read -r qw_cc_mib qw_cc_slots qw_cc_min qw_cc_disk <<< "$(conv_cache_effective qwen)"
+      # The Qwen vision entry's own name for the shared pack (see above): the pack's
+      # base name with .basalt become .vision.basalt. Linked only for a real start,
+      # and only when the pack exists: a dangling link would just replace Basalt's
+      # "no such model file" with one about a broken link.
+      local qw_pack="$MODELS/qwen3.8-unsloth-v3.1/basalt/Qwen3.8-FN-UD-Q4_K_XL.basalt"
+      local qw_vision_root="$HOME/.cache/basalt/qwen-vision"
+      local qw_vision_model="$qw_vision_root/${qw_pack##*/}"
+      qw_vision_model="${qw_vision_model%.basalt}.vision.basalt"
+      if [[ "${DRY_RUN:-0}" != 1 && -e "$qw_pack" ]] &&
+         ! { mkdir -p "$qw_vision_root" && ln -sfn "$qw_pack" "$qw_vision_model"; }; then
+        echo "router: cannot link $qw_pack as $qw_vision_model" >&2
+        return 1
+      fi
+      CONFIG_TMP="$(mktemp)"
+      jq -n \
+        --arg ds_vision "$MODELS/deepseek-v41-1017/basalt/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.vision.basalt" \
+        --arg qw_model "$qw_pack" \
+        --arg qw_vision_dir "$qw_vision_root/conversations" \
+        --arg qw_vision_model "$qw_vision_model" \
+        --arg host "$HOST" \
+        --arg ds_gpus "$ROUTER_DS_GPUS" \
+        --arg qw_gpus "$ROUTER_QWEN_GPUS" \
+        --arg ds_mode "$ROUTER_DS_GPU_MODE" \
+        --argjson port "$PORT" \
+        --argjson ds_par "$ROUTER_DS_PARALLEL" \
+        --argjson ds_ctx "$ROUTER_DS_CTX" \
+        --argjson qw_ctx "$ROUTER_QWEN_CTX" \
+        --argjson rsv "$(( VRAM_RESERVE_MIB + 700 ))" \
+        --argjson mcache "$MODEL_CACHE_MIB" \
+        --argjson idle "$IDLE_SLEEP_S" \
+        --arg vision "$VISION" \
+        --argjson ds_cc_mib "$ds_cc_mib" --argjson ds_cc_slots "$ds_cc_slots" \
+        --argjson ds_cc_min "$ds_cc_min" --argjson ds_cc_disk "$ds_cc_disk" \
+        --argjson qw_cc_mib "$qw_cc_mib" --argjson qw_cc_slots "$qw_cc_slots" \
+        --argjson qw_cc_min "$qw_cc_min" --argjson qw_cc_disk "$qw_cc_disk" \
+        'def vis: if ($vision | test("^[0-9]+$")) then ($vision | tonumber) else $vision end;
+         # the conversation cache of one entry, from the values of its model: an
+         # explicit CONV_CACHE_* is already folded in. A 0 turns that tier off, and
+         # with the RAM tier gone its slots have nothing left to count.
+         def cc($mib; $slots; $min; $disk):
+           (if $mib > 0 then {"conversation-cache-mib": $mib,
+                              "conversation-cache-slots": $slots} else {} end)
+           + (if ($mib > 0 or $disk > 0) then {"conversation-cache-min-tokens": $min} else {} end)
+           + (if $disk > 0 then {"conversation-cache-disk-mib": $disk} else {} end);
+         def ds($alias; $model; $v):
+           {alias: $alias, model: $model, vision: $v, gpu: $ds_gpus, parallel: $ds_par,
+            "max-context": $ds_ctx}
+           + (if $ds_mode != "" then {"gpu-mode": $ds_mode} else {} end);
+         def qw($alias; $model; $v):
+           {alias: $alias, model: $model, vision: $v, gpu: $qw_gpus, kv: "int8", parallel: 2,
+            "max-context": $qw_ctx, "resident-experts": true};
+         {version: 2,
+          models: [ (ds("deepseek-v4.1-flash"; $ds_vision; vis)
+                     + cc($ds_cc_mib; $ds_cc_slots; $ds_cc_min; $ds_cc_disk)),
+                    (qw("qwen3.8-flash-next"; $qw_model; "off")
+                     + cc($qw_cc_mib; $qw_cc_slots; $qw_cc_min; $qw_cc_disk)),
+                    (qw("qwen3.8-flash-next-vision"; $qw_vision_model; vis)
+                     + cc($qw_cc_mib; $qw_cc_slots; $qw_cc_min; $qw_cc_disk)
+                     + {"conversation-cache-dir": $qw_vision_dir})],
+          engine: ({"vram-reserve-mib": $rsv, "answer-room": 0}
+                   # idle-sleep is a model option in Basalt 0.6: under "server" it refuses the config
+                   + (if $idle > 0 then {"idle-sleep": $idle} else {} end)),
+          server: ({"host": $host, "port": $port}
+                   + (if $mcache > 0 then {"model-cache-mib": $mcache} else {} end))}' > "$CONFIG_TMP"
+      RUN_CWD="$BASALT_ROUTER_DIR"
+      CMD=("$BASALT_ROUTER_DIR/bin/basalt" serve --config "$CONFIG" "$@")
+      # opencode's default becomes DeepSeek (the stronger model of the two); the
+      # three aliases are served on this one port, each with the context limit of
+      # its own model, so both Qwen variants budget the same context.
+      SYNC_ALIAS="deepseek-v4.1-flash"
+      SYNC_CTX="$ROUTER_DS_CTX"
+      SYNC_EXTRA_ALIASES=("qwen3.8-flash-next" "qwen3.8-flash-next-vision")
+      SYNC_EXTRA_CTXS=("$ROUTER_QWEN_CTX" "$ROUTER_QWEN_CTX")
+      ;;
     *)
       echo "Unknown profile or flag: $PROFILE (try: llm-serve --help)" >&2
       return 1
@@ -1105,8 +1454,11 @@ EOF
 
   # Point opencode's default model at the profile being started, so new
   # opencode sessions show the model that is actually loaded (with its limits).
-  # Set OPENCODE_SYNC=0 to skip. OPENCODE_SYNC=limit updates only the context
-  # limit of that port's model; duo and qwen-pair use it for their second server.
+  # Set OPENCODE_SYNC=0 to skip. OPENCODE_SYNC=limit touches no default model, only
+  # the context limits of the aliases on that port; duo and qwen-pair use it for
+  # their second server. router is the one profile with several models on one port:
+  # SYNC_EXTRA_ALIASES and SYNC_EXTRA_CTXS give every alias that is not the default
+  # its own limit, in the full sync and in the limit-only one alike.
   sync_opencode() {
     local cfg="${OPENCODE_CONFIG_FILE:-$HOME/.config/opencode/opencode.json}"
     local provider="${OPENCODE_PROVIDER:-llamacpp}" sync="${OPENCODE_SYNC:-1}"
@@ -1117,28 +1469,52 @@ EOF
     [[ -n "$alias" ]] || return 0
 
     if [[ "$sync" == limit ]]; then
-      [[ -n "$ctx" ]] || return 0
-      local matches p tmp
-      if ! matches="$(jq -r --arg m "$alias" --arg port "$PORT" '
-          (.provider // {}) | to_entries[]
-          | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-          | select(.value.models[$m]) | .key' "$cfg")"; then
-        echo "opencode: cannot read $cfg; context limit not updated." >&2
-        return 0
+      # One port can serve several aliases (router), each with the context limit of
+      # its own model, so every alias that has a limit here gets its limit updated.
+      # As in the full sync: every alias is looked up before anything is written, so
+      # a missing entry cannot leave one model promising a stale context.
+      local -a lim_alias=() lim_ctx=() lim_providers=()
+      local i m2 providers p tmp
+      if [[ -n "$ctx" ]]; then
+        lim_alias+=("$alias")
+        lim_ctx+=("$ctx")
       fi
-      if [[ -z "$matches" ]]; then
-        echo "opencode: no provider on port $PORT has '$alias'; context limit not updated."
-        return 0
-      fi
+      for i in "${!SYNC_EXTRA_ALIASES[@]}"; do
+        m2="${SYNC_EXTRA_ALIASES[i]}"
+        [[ -n "${SYNC_EXTRA_CTXS[i]:-}" ]] || continue
+        lim_alias+=("$m2")
+        lim_ctx+=("${SYNC_EXTRA_CTXS[i]}")
+      done
+      (( ${#lim_alias[@]} )) || return 0
+      for i in "${!lim_alias[@]}"; do
+        if ! providers="$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
+            (.provider // {}) | to_entries[]
+            | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+            | select(.value.models[$m]) | .key' "$cfg")"; then
+          echo "opencode: cannot read $cfg; context limit not updated." >&2
+          return 0
+        fi
+        if [[ -z "$providers" ]]; then
+          echo "opencode: no provider on port $PORT has '${lim_alias[i]}'; context limit not updated."
+          return 0
+        fi
+        lim_providers+=("$providers")
+      done
       tmp="$(mktemp "$cfg.XXXXXX")"
-      if jq --arg m "$alias" --arg port "$PORT" --arg ctx "$ctx" '
-            .provider |= map_values(
-              if ((.options.baseURL // "") | contains(":" + $port + "/")) and .models[$m]
-              then .models[$m].limit.context = ($ctx | tonumber) else . end)' "$cfg" >"$tmp"; then
+      if jq --arg port "$PORT" --arg more "${lim_alias[*]}" --arg more_ctx "${lim_ctx[*]}" '
+            ($more | split(" ")) as $m2 | ($more_ctx | split(" ")) as $c2
+            | .provider |= map_values(
+                if (.options.baseURL // "") | contains(":" + $port + "/")
+                then reduce range(0; $m2 | length) as $j (.;
+                       if .models[$m2[$j]]
+                       then .models[$m2[$j]].limit.context = ($c2[$j] | tonumber) else . end)
+                else . end)' "$cfg" >"$tmp"; then
         cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
-        while read -r p; do
-          echo "opencode: $p/$alias context -> $ctx"
-        done <<< "$matches"
+        for i in "${!lim_alias[@]}"; do
+          while read -r p; do
+            echo "opencode: $p/${lim_alias[i]} context -> ${lim_ctx[i]}"
+          done <<< "${lim_providers[i]}"
+        done
       else
         rm -f "$tmp"
         echo "opencode: failed to update $cfg" >&2
@@ -1156,15 +1532,41 @@ EOF
       echo "opencode: no '$provider/$alias' entry in $cfg; add one to sync it." >&2
       return 0
     fi
+    # More aliases on the same port: the router serves three of them (DeepSeek with
+    # its image encoder, Qwen with and without it), and each needs its own context
+    # limit. All of them must have an entry before anything is written: two of
+    # three limits updated would leave one model promising the wrong context. An
+    # alias without its own limit is skipped rather than half-synced.
+    local -a extra_alias=() extra_ctx=()
+    local i m2
+    for i in "${!SYNC_EXTRA_ALIASES[@]}"; do
+      m2="${SYNC_EXTRA_ALIASES[i]}"
+      [[ -n "${SYNC_EXTRA_CTXS[i]:-}" ]] || continue
+      if ! jq -e --arg p "$provider" --arg m "$m2" '.provider[$p].models[$m]' "$cfg" >/dev/null; then
+        echo "opencode: no '$provider/$m2' entry in $cfg; add one to sync it." >&2
+        return 0
+      fi
+      extra_alias+=("$m2")
+      extra_ctx+=("${SYNC_EXTRA_CTXS[i]}")
+    done
 
     local tmp
     tmp="$(mktemp "$cfg.XXXXXX")"
-    if jq --arg p "$provider" --arg m "$alias" --arg ctx "$ctx" '
-          .model = "\($p)/\($m)" | .small_model = "\($p)/\($m)"
+    if jq --arg p "$provider" --arg m "$alias" --arg ctx "$ctx" \
+          --arg more "${extra_alias[*]}" --arg more_ctx "${extra_ctx[*]}" '
+          ($more | if . == "" then [] else split(" ") end) as $m2
+          | ($more_ctx | if . == "" then [] else split(" ") end) as $c2
+          | .model = "\($p)/\($m)" | .small_model = "\($p)/\($m)"
           | if $ctx != "" then .provider[$p].models[$m].limit.context = ($ctx | tonumber) else . end
+          | reduce range(0; $m2 | length) as $i
+              (.; .provider[$p].models[$m2[$i]].limit.context = ($c2[$i] | tonumber))
         ' "$cfg" >"$tmp"; then
       cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
       echo "opencode: default model -> $provider/$alias${ctx:+ (ctx $ctx)}"
+      # the other aliases are reported the way the limit-only sync reports its one
+      for i in "${!extra_alias[@]}"; do
+        echo "opencode: $provider/${extra_alias[$i]} context -> ${extra_ctx[$i]}"
+      done
     else
       rm -f "$tmp"
       echo "opencode: failed to update $cfg" >&2

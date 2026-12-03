@@ -21,6 +21,18 @@
             "output": 32768
           }
         },
+        "qwen3.8-flash-next-vision": {
+          "id": "qwen3.8-flash-next-vision",
+          "name": "Qwen3.8-Flash-Next with image input (UD-Q4_K_XL)",
+          "attachment": true,
+          "tool_call": true,
+          "reasoning": true,
+          "temperature": true,
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          }
+        },
         "deepseek-v4.1-flash": {
           "id": "deepseek-v4.1-flash",
           "name": "DeepSeek-V4.1-Flash-1017 (UD-Q2_K_XL)",
