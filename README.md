@@ -50,6 +50,8 @@ llm-serve -d deepseek       # DeepSeek UD-Q2_K_XL on Basalt: same quality as May
 llm-serve deepseek-maya     # DeepSeek UD-Q2_K_XL on Project Maya: faster to the first token of a long new prompt
 llm-serve qwen-llama        # Qwen3.8-Flash-Next UD-Q4_K_XL + MTP draft, 256k ctx (llama.cpp fallback)
 llm-serve deepseek-llama    # DeepSeek-V4.1-Flash UD-Q2_K_XL + DSpark draft, 512k ctx (llama.cpp fallback)
+llm-serve -d router         # both models in one Basalt server on one port: DeepSeek with image input, Qwen twice (off, -vision), needs -d
+llm-serve load deepseek-v4.1-flash   # ask that router which entry is to answer the next request
 llm-serve --status
 llm-serve --stop
 DRY_RUN=1 llm-serve qwen    # print the full launch command, start nothing
@@ -69,7 +71,25 @@ verifies each pid file still belongs to one of our servers (recorded start time
 + cmdline) before signalling anything, and stops servers by session, so engine
 children go with them. `duo` runs Qwen on GPU 0 at `PORT` and DeepSeek on GPU 1
 at `PORT2` (default `PORT`+1), also needs `-d`, and clients reach DeepSeek on
-`PORT2`. Environment overrides: `PORT`, `HOST`,
+`PORT2`. `router` puts both models in one Basalt server on `PORT` instead: a
+version 2 config with three entries — one DeepSeek entry with its image encoder
+on (the GPU test measured the same t/s with and without it, so a second entry
+bought nothing but a 24–34 s reload on every switch between them), and Qwen
+twice: encoder off under its plain alias, on under a `-vision` alias. So a
+request picks image input or none with the `model` field it already sends. One
+entry is loaded at a time and `MODEL_CACHE_MIB` parks the one the router
+switched away from in RAM together with its conversations, so every switch is a
+swap rather than a reload. The two Qwen entries keep their conversations apart
+(the `-vision` entry gets its own `conversation-cache-dir`, because two entries
+of one pack file may not share one), so switching variants does not mix
+contexts. `VISION` says how the encoder works, on the DeepSeek entry and the
+Qwen `-vision` entry; `VISION=off` leaves all three without image input, and a card
+number there has to be one of both entries' cards.
+`llm-serve load <model>` asks for a swap before the first request that needs it
+(it posts `{"model": NAME}` to the router's `/v1/load` and prints the reply, and
+`NAME` may be the `-vision` alias). `duo` stays available for the two models
+running at the same time, on two ports.
+Environment overrides: `PORT`, `HOST`,
 `CTX`, `SPEC=0` (no speculative decoding), `MODELS`, `LLAMA_BIN`, `LOG_DIR`,
 `MAYA_DIR` (default `~/dev/maya-src`),
 `BASALT_DIR` (default `~/dev/basalt-builds/basalt-056`, Basalt 0.5.6),
@@ -80,12 +100,36 @@ PR #481, which `BASALT_DIR` lacks), `BASALT_DS_PYTHON` (default
 `$BASALT_DIR/.venv/bin/python`; the Python that runs the `BASALT_DS_DIR`
 server; both default builds' `.venv` is a link to `~/dev/basalt-src/.venv`,
 so that checkout must stay),
+`BASALT_ROUTER_DIR` (default `~/dev/basalt-builds/basalt-062`; the Basalt build the
+`router` profile runs — the one whose router serves several models from one
+version 2 config),
+`ROUTER_DS_GPUS` and `ROUTER_QWEN_GPUS` (router: the cards each entry gets, nvidia-smi
+numbers like `0,1` — the first is the main card — or `all`; default: every card
+nvidia-smi lists for DeepSeek and the first one for Qwen, so nothing machine-tuned is
+hard-coded, and a start is refused with a named variable when nvidia-smi cannot answer
+at all. `gpu-mode: split` is written for DeepSeek only when its list has two or more
+cards),
+`ROUTER_DS_PARALLEL` (router: DeepSeek batch slots, 1-8, default 3; its Qwen model
+always runs 2, and `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
+`ROUTER_QWEN_CTX` (default 262144) are the two contexts, one per model (the two Qwen
+entries share `ROUTER_QWEN_CTX`), so `CTX` does not apply to `router`; `MODEL_CACHE_MIB`
+(MiB of RAM that parks the entry the router switched away from with its
+conversations, `0` turns that off; default: half of the machine's RAM, `MemTotal/2`
+— the other half stays for the running model's RAM experts and its conversation
+cache, and Basalt does not park a model bigger than the budget: it reloads it, and
+its conversations come back from the disk cache) and `IDLE_SLEEP_S` (default 0 = off;
+Basalt's `idle-sleep`, seconds, written under `engine` where Basalt 0.6 expects it)
+round out the router's settings. `router` reads the
+`CONV_CACHE_*` knobs per model: each entry carries the budget of its own model - the
+deepseek profile's numbers for DeepSeek, the qwen profile's for each Qwen entry - and an
+explicit `CONV_CACHE_*` is written into all three entries, so nothing about the
+conversation cache sits under `engine`.
 `DRY_RUN=1` (print the command — plus the generated config for the engine
 profiles — and exit; no server, no opencode sync, nothing written to `$LOG_DIR`). Extra arguments after the
 profile go to `llama-server` (or to `maya.py` / `basalt serve`).
 `PARALLEL=N` gives the `qwen` profile N Basalt batch slots (1-8, default 1); above 1 the slots share
 int8 K/V (Basalt rates it lossless for this model) and every slot gets the full context. It also gives the `deepseek` profile N slots (`duo` always runs 2), each with the full context: 716800 tokens (700k) by default.
-`HOST` defaults to `0.0.0.0`, except `qwen`, `deepseek` and `deepseek-maya`
+`HOST` defaults to `0.0.0.0`, except `qwen`, `deepseek`, `deepseek-maya` and `router`
 (the Basalt and Maya profiles),
 which bind to `127.0.0.1` unless `HOST` is set explicitly.
 
@@ -111,9 +155,16 @@ uses. So that opencode always shows (and budgets context for) the loaded model,
 to the profile's alias, and that model's context limit to the `-c` in use, every
 time it starts a server. Each profile's `--alias` must have a matching entry
 under the `llamacpp` provider: see `opencode/llamacpp-provider.json`.
+`router` is the one profile with three aliases on one port: it sets the default to
+`deepseek-v4.1-flash` and gives every alias the context limit of its model
+(`ROUTER_DS_CTX` for DeepSeek, `ROUTER_QWEN_CTX` for both Qwen aliases), so picking
+the `-vision` alias in opencode asks that router for image input. All three need an
+entry under the provider: if one is missing, nothing is synced and `llm-serve` says
+which alias to add.
 Sessions already open keep their model until restarted. `OPENCODE_SYNC=0` turns
-this off. `OPENCODE_SYNC=limit` updates only the context limit of that port's
-model; duo and qwen-pair use it for their second server.
+this off. `OPENCODE_SYNC=limit` changes no default model, only the context limits of
+the aliases served on that port - all of them on `router` - and duo and qwen-pair use
+it for their second server.
 
 ## Benchmarks
 

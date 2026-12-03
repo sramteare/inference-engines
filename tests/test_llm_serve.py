@@ -15,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "bin" / "llm-serve"
+# the Basalt build the router profile runs on, same default as the script's
+BASALT_TREE = os.environ.get("BASALT_ROUTER_DIR") or os.path.expanduser("~/dev/basalt-builds/basalt-062")
 MARKER = "STUB-LLAMA-SERVER-LAUNCHED"
 WAIT_MSG = "Waiting for GPU memory"
 
@@ -774,8 +776,18 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             "MAYA_DIR": str(maya_dir),
             "MOE_CACHE_MIB": "65536",
         }
+        router_dir = self.tmp / "basalt-router-dir"
+        (router_dir / "bin").mkdir(parents=True)
+        router_basalt = router_dir / "bin" / "basalt"
+        router_basalt.write_text("#!/bin/sh\nexit 0\n")
+        router_basalt.chmod(0o755)
+        stub_env["BASALT_ROUTER_DIR"] = str(router_dir)
+        # the router asks nvidia-smi which cards it has; this stub only answers the
+        # compute-apps query, so the router is told the cards here
+        stub_env["ROUTER_DS_GPUS"] = "0,1"
+        stub_env["ROUTER_QWEN_GPUS"] = "0"
         for profile in ("qwen", "deepseek", "deepseek-maya", "qwen-llama",
-                        "deepseek-llama", "qwen-basalt", "deepseek-basalt"):
+                        "deepseek-llama", "qwen-basalt", "deepseek-basalt", "router"):
             out = self.run_serve(free_port(), profile=profile, **stub_env)
             self.assertEqual(out.returncode, 0,
                              f"{profile}: {out.stdout}{out.stderr}")
@@ -1683,6 +1695,531 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("VISION must be off, dynamic, cpu or a GPU number", out.stderr)
 
+    def router_dir(self, marker=False):
+        # A BASALT_ROUTER_DIR with an executable bin/basalt: router checks for it
+        # exactly like deepseek checks BASALT_DS_DIR. marker=True makes it print
+        # the launch marker, so a test can see whether it was ever started.
+        router_dir = self.tmp / "basalt-router-dir"
+        (router_dir / "bin").mkdir(parents=True, exist_ok=True)
+        basalt = router_dir / "bin" / "basalt"
+        basalt.write_text(f"#!/bin/sh\necho {MARKER}\n" if marker else "#!/bin/sh\nexit 0\n")
+        basalt.chmod(0o755)
+        return str(router_dir)
+
+    def meminfo(self, text):
+        # A MemTotal fixture for MODEL_CACHE_MIB's default (kB, like /proc/meminfo).
+        # A fresh file per call: one test can hold two of them at a time.
+        fd, name = tempfile.mkstemp(prefix="meminfo-", dir=str(self.tmp), text=True)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        return name
+
+    def router_config(self, stdout):
+        # DRY_RUN prints the launch command, then "# <config path>" and the config.
+        _, sep, config = stdout.partition("\n# ")
+        self.assertTrue(sep, stdout)
+        self.assertTrue(config.split("\n", 1)[0].endswith("/basalt-router.json"), config)
+        return json.loads(config.split("\n", 1)[1])
+
+    def router_dry_run(self, **env):
+        # Returns the whole stdout, the port and the parsed config. The card lists
+        # and MemTotal are pinned here so the config tests do not depend on the
+        # machine; the tests for those two defaults call llm-serve themselves.
+        if shutil.which("jq") is None:
+            self.skipTest("jq not found on this machine")
+        env.setdefault("BASALT_ROUTER_DIR", self.router_dir())
+        # 246 GiB of RAM: the park budget every router config test asserts on.
+        env.setdefault("LLM_SERVE_MEMINFO", self.meminfo("MemTotal:       257949696 kB\n"))
+        env.setdefault("ROUTER_DS_GPUS", "0,1")
+        env.setdefault("ROUTER_QWEN_GPUS", "0")
+        port = free_port()
+        out = self.run_serve(port, profile="router", DRY_RUN="1", **env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.splitlines()[0].endswith("/basalt-router.json"), out.stdout)
+        return out, port, self.router_config(out.stdout)
+
+    def router_dry_run_without_cards(self, nvidia_stub, **env):
+        # The card variables stay unset, so the card lists come from this stub
+        # nvidia-smi (which the GPU-wait tests never see: DRY_RUN stops earlier).
+        self.install_nvidia_stub(nvidia_stub)
+        port = free_port()
+        out = self.run_serve(port, profile="router", DRY_RUN="1",
+                             BASALT_ROUTER_DIR=self.router_dir(),
+                             LLM_SERVE_MEMINFO=self.meminfo("MemTotal:  1048576 kB\n"), **env)
+        return out, port
+
+    def assert_basalt_names_unique(self, models):
+        # Basalt answers for an entry under its alias *and* under the base name of
+        # its model file, and refuses to serve one name twice: no two entries may
+        # name the same file, and no alias may be another entry's file name.
+        bases = {m["alias"]: m["model"].rsplit("/", 1)[-1] for m in models}
+        self.assertEqual(len(set(bases.values())), len(bases), bases)
+        for alias, base in bases.items():
+            for other, other_base in bases.items():
+                if other != alias:
+                    self.assertNotEqual(other_base, alias,
+                                        f"{other} would answer to '{alias}' too")
+
+    def test_router_config_defaults(self):
+        out, port, cfg = self.router_dry_run()
+        self.assertIn(f"{self.tmp}/basalt-router-dir/bin/basalt serve --config "
+                      f"{self.logs}/basalt-router.json", out.stdout)
+        self.assertEqual(cfg["version"], 2)
+        # three entries, the DeepSeek one first (loaded at start); there is no
+        # DeepSeek -vision entry: image input costs it no speed, so one entry does
+        # both jobs, and every switch between two entries of one pack was a reload
+        self.assertEqual([m["alias"] for m in cfg["models"]],
+                         ["deepseek-v4.1-flash", "qwen3.8-flash-next",
+                          "qwen3.8-flash-next-vision"])
+        self.assertNotIn("deepseek-v4.1-flash-vision", json.dumps(cfg))
+        by = {m["alias"]: m for m in cfg["models"]}
+        # DeepSeek reads the vision pack, and the two Qwen entries must not name
+        # the same file - the vision one reads it through a symlink in its cache
+        # directory's parent
+        self.assertTrue(by["deepseek-v4.1-flash"]["model"]
+                        .endswith("DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.vision.basalt"),
+                        by["deepseek-v4.1-flash"]["model"])
+        self.assertTrue(by["qwen3.8-flash-next"]["model"]
+                        .endswith("Qwen3.8-FN-UD-Q4_K_XL.basalt"),
+                        by["qwen3.8-flash-next"]["model"])
+        qwen_vision_model = by["qwen3.8-flash-next-vision"]["model"]
+        self.assertTrue(qwen_vision_model.endswith("Qwen3.8-FN-UD-Q4_K_XL.vision.basalt"),
+                        qwen_vision_model)
+        self.assertIn("/.cache/basalt/qwen-vision/", qwen_vision_model)
+        self.assertNotEqual(qwen_vision_model.rsplit("/", 1)[-1],
+                            by["qwen3.8-flash-next"]["model"].rsplit("/", 1)[-1])
+        self.assert_basalt_names_unique(cfg["models"])
+        # image input: DeepSeek always has it (VISION), Qwen only under -vision
+        self.assertEqual(by["deepseek-v4.1-flash"]["vision"], "dynamic")
+        self.assertEqual(by["qwen3.8-flash-next"]["vision"], "off")
+        self.assertEqual(by["qwen3.8-flash-next-vision"]["vision"], "dynamic")
+        # two entries of one pack file may not share a conversation cache
+        for alias in ("deepseek-v4.1-flash", "qwen3.8-flash-next"):
+            self.assertNotIn("conversation-cache-dir", by[alias], alias)
+        self.assertTrue(
+            by["qwen3.8-flash-next-vision"]["conversation-cache-dir"]
+            .endswith("/.cache/basalt/qwen-vision/conversations"),
+            by["qwen3.8-flash-next-vision"]["conversation-cache-dir"])
+        # every entry keeps the keys of its own model, and none of them carries
+        # slot-full-context: Basalt 0.6.0 removed it, its slots may each use the
+        # whole max-context anyway
+        entry = by["deepseek-v4.1-flash"]
+        self.assertEqual(entry["gpu"], "0,1")
+        self.assertEqual(entry["gpu-mode"], "split")
+        self.assertEqual(entry["parallel"], 3)
+        self.assertNotIn("slot-full-context", entry)
+        self.assertEqual(entry["max-context"], 716800)
+        self.assertNotIn("kv", entry)
+        for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
+            entry = by[alias]
+            self.assertEqual(entry["gpu"], "0", alias)
+            self.assertNotIn("gpu-mode", entry, alias)
+            self.assertEqual(entry["kv"], "int8", alias)
+            self.assertEqual(entry["parallel"], 2, alias)
+            self.assertNotIn("slot-full-context", entry, alias)
+            self.assertEqual(entry["max-context"], 262144, alias)
+            self.assertIs(entry["resident-experts"], True, alias)
+        engine = cfg["engine"]
+        self.assertEqual(engine["vram-reserve-mib"], 3072 + 700)
+        self.assertEqual(engine["answer-room"], 0)
+        # vision moved into every entry; max-context lives on each model too
+        self.assertNotIn("vision", engine)
+        self.assertNotIn("max-context", engine)
+        # each entry keeps the conversation-cache budget of its own model - the
+        # deepseek profile's numbers for DeepSeek, qwen's for both Qwen entries -
+        # and the engine block never carries one, set or default
+        for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
+            entry = by[alias]
+            self.assertEqual(entry["conversation-cache-mib"], 16384, alias)
+            self.assertEqual(entry["conversation-cache-slots"], 4, alias)
+            self.assertEqual(entry["conversation-cache-min-tokens"], 32768, alias)
+            self.assertEqual(entry["conversation-cache-disk-mib"], 65536, alias)
+        deepseek = by["deepseek-v4.1-flash"]
+        self.assertEqual(deepseek["conversation-cache-mib"], 2048)
+        self.assertEqual(deepseek["conversation-cache-slots"], 16)
+        self.assertEqual(deepseek["conversation-cache-min-tokens"], 8192)
+        self.assertEqual(deepseek["conversation-cache-disk-mib"], 16384)
+        for key in ("conversation-cache-mib", "conversation-cache-slots",
+                    "conversation-cache-min-tokens", "conversation-cache-disk-mib"):
+            self.assertNotIn(key, engine, key)
+        server = cfg["server"]
+        self.assertEqual(server["host"], "127.0.0.1")
+        self.assertEqual(server["port"], port)
+        # half of the fixture's 246 GiB of RAM, in MiB, rounded down
+        self.assertEqual(server["model-cache-mib"], 125952)
+        self.assertNotIn("idle-sleep", server)
+
+    def test_router_config_overrides(self):
+        # One DeepSeek slot and both contexts overridden; no entry gets a
+        # slot-full-context key at any slot count (Basalt 0.6.0 removed it);
+        # MODEL_CACHE_MIB=0 and IDLE_SLEEP_S=0: both server keys absent;
+        # CONV_CACHE_MIB=0 drops the RAM tier keys but keeps the
+        # min-tokens one while the disk tier is still on, as the qwen case does.
+        _, port, cfg = self.router_dry_run(
+            HOST="0.0.0.0", VRAM_RESERVE_MIB="1024", VISION="1", ROUTER_QWEN_GPUS="0,1",
+            ROUTER_DS_PARALLEL="1", ROUTER_DS_CTX="131072", ROUTER_QWEN_CTX="65536",
+            MODEL_CACHE_MIB="0", IDLE_SLEEP_S="0",
+            CONV_CACHE_MIB="0", CONV_CACHE_SLOTS="9", CONV_CACHE_MIN_TOKENS="1024",
+            CONV_CACHE_DISK_MIB="2048")
+        by = {m["alias"]: m for m in cfg["models"]}
+        self.assertEqual(len(cfg["models"]), 3)
+        self.assert_basalt_names_unique(cfg["models"])
+        self.assertNotIn("deepseek-v4.1-flash-vision", json.dumps(cfg))
+        entry = by["deepseek-v4.1-flash"]
+        self.assertEqual(entry["parallel"], 1)
+        self.assertNotIn("slot-full-context", entry)
+        self.assertEqual(entry["max-context"], 131072)
+        # VISION=1 is a GPU number, and it reaches the DeepSeek entry and the Qwen
+        # -vision entry; the plain Qwen entry stays without the encoder
+        self.assertEqual(entry["vision"], 1)
+        for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
+            self.assertEqual(by[alias]["parallel"], 2, alias)
+            self.assertNotIn("slot-full-context", by[alias], alias)
+            self.assertEqual(by[alias]["max-context"], 65536, alias)
+        self.assertEqual(by["qwen3.8-flash-next"]["vision"], "off")
+        self.assertEqual(by["qwen3.8-flash-next-vision"]["vision"], 1)
+        self.assertNotIn("vision", cfg["engine"])
+        engine = cfg["engine"]
+        self.assertEqual(engine["vram-reserve-mib"], 1024 + 700)
+        # nothing about the conversation cache belongs under engine: an explicit value
+        # is written in every entry, and with the RAM tier off here its two keys are
+        # gone while the other two carry the value that was given
+        for key in ("conversation-cache-mib", "conversation-cache-slots",
+                    "conversation-cache-min-tokens", "conversation-cache-disk-mib"):
+            self.assertNotIn(key, engine, key)
+        for entry in cfg["models"]:
+            self.assertNotIn("conversation-cache-mib", entry, entry["alias"])
+            self.assertNotIn("conversation-cache-slots", entry, entry["alias"])
+            self.assertEqual(entry["conversation-cache-min-tokens"], 1024, entry["alias"])
+            self.assertEqual(entry["conversation-cache-disk-mib"], 2048, entry["alias"])
+        server = cfg["server"]
+        self.assertEqual(server["host"], "0.0.0.0")
+        self.assertEqual(server["port"], port)
+        self.assertNotIn("model-cache-mib", server)
+        self.assertNotIn("idle-sleep", server)
+        # VISION=off: every entry is written with the encoder off, the Qwen
+        # -vision alias included, so the alias a request asks for always exists;
+        # MODEL_CACHE_MIB=1 is the smallest park and IDLE_SLEEP_S>0 writes the key.
+        _, _, cfg = self.router_dry_run(VISION="off", MODEL_CACHE_MIB="1", IDLE_SLEEP_S="90",
+                                        CONV_CACHE_DISK_MIB="0")
+        self.assertEqual([m["vision"] for m in cfg["models"]], ["off"] * 3)
+        self.assertEqual(len(cfg["models"]), 3)
+        self.assertEqual(cfg["server"]["model-cache-mib"], 1)
+        # idle-sleep is a model option in Basalt 0.6: under "server" it refuses the
+        # whole config, so it has to sit in the engine block
+        self.assertEqual(cfg["engine"]["idle-sleep"], 90)
+        self.assertNotIn("idle-sleep", cfg["server"])
+        # only the disk tier was set (off), so the disk key is gone everywhere and
+        # the RAM tier keeps the budget of its own model in each entry
+        self.assertNotIn("conversation-cache-min-tokens", cfg["engine"])
+        self.assertNotIn("conversation-cache-disk-mib", cfg["engine"])
+        by = {m["alias"]: m for m in cfg["models"]}
+        self.assertEqual(by["deepseek-v4.1-flash"]["conversation-cache-mib"], 2048)
+        self.assertEqual(by["deepseek-v4.1-flash"]["conversation-cache-min-tokens"], 8192)
+        self.assertEqual(by["qwen3.8-flash-next"]["conversation-cache-mib"], 16384)
+        self.assertEqual(by["qwen3.8-flash-next"]["conversation-cache-min-tokens"], 32768)
+        for entry in cfg["models"]:
+            self.assertNotIn("conversation-cache-disk-mib", entry, entry["alias"])
+        # one explicit value reaches all three entries, with the RAM budgets of the
+        # two models kept: an unset CONV_CACHE_MIB used to swallow the slots and the
+        # min-tokens as well, writing neither the given value nor the default
+        _, _, cfg = self.router_dry_run(CONV_CACHE_SLOTS="8")
+        self.assertEqual([m["conversation-cache-slots"] for m in cfg["models"]], [8, 8, 8])
+        self.assertEqual([m["conversation-cache-mib"] for m in cfg["models"]],
+                         [2048, 16384, 16384])
+        self.assertNotIn("conversation-cache-slots", cfg["engine"])
+        _, _, cfg = self.router_dry_run(CONV_CACHE_MIN_TOKENS="1234")
+        self.assertEqual([m["conversation-cache-min-tokens"] for m in cfg["models"]],
+                         [1234, 1234, 1234])
+        self.assertEqual([m["conversation-cache-slots"] for m in cfg["models"]], [16, 4, 4])
+        self.assertNotIn("conversation-cache-min-tokens", cfg["engine"])
+        _, _, cfg = self.router_dry_run(CONV_CACHE_DISK_MIB="4096")
+        self.assertEqual([m["conversation-cache-disk-mib"] for m in cfg["models"]],
+                         [4096, 4096, 4096])
+        self.assertEqual([m["conversation-cache-mib"] for m in cfg["models"]],
+                         [2048, 16384, 16384])
+        self.assertNotIn("conversation-cache-disk-mib", cfg["engine"])
+        # both tiers off: no conversation-cache key at all, and the Qwen vision
+        # entry keeps its own cache dir whatever the engine budgets
+        _, _, cfg = self.router_dry_run(CONV_CACHE_MIB="0", CONV_CACHE_DISK_MIB="0")
+        for key in ("conversation-cache-mib", "conversation-cache-slots",
+                    "conversation-cache-min-tokens", "conversation-cache-disk-mib"):
+            self.assertNotIn(key, cfg["engine"])
+            for entry in cfg["models"]:
+                self.assertNotIn(key, entry, f"{entry['alias']}: {key}")
+        by = {m["alias"]: m for m in cfg["models"]}
+        self.assertTrue(by["qwen3.8-flash-next-vision"]["conversation-cache-dir"]
+                        .endswith("/.cache/basalt/qwen-vision/conversations"))
+
+    @unittest.skipUnless(Path(BASALT_TREE, "serve", "config.py").is_file(),
+                         f"no Basalt tree with serve/config.py at {BASALT_TREE}")
+    def test_router_config_loads_in_basalt(self):
+        # Basalt's own parser has to take the file: a key it moved or renamed is a
+        # refused start (idle-sleep under "server" was one), and no assertion on our
+        # own JSON would notice. DRY_RUN prints the config instead of writing it, so
+        # the file here is the printed one.
+        out, _, cfg = self.router_dry_run(IDLE_SLEEP_S="60")
+        path = os.path.join(self.tmp, "basalt-router.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+        sys.path.insert(0, BASALT_TREE)
+        try:
+            from serve import config as serve_config
+            loaded = serve_config.load_config_file(path, serve_config.build_parser())
+        finally:
+            sys.path.remove(BASALT_TREE)
+        self.assertEqual(len(loaded.models), 3)
+        # idle-sleep reached every model through the engine block, and each entry kept
+        # its own conversation-cache budget as engine words of that one entry alone
+        self.assertEqual([m["alias"] for m in cfg["models"]],
+                         ["deepseek-v4.1-flash", "qwen3.8-flash-next", "qwen3.8-flash-next-vision"])
+        for entry, model in zip(cfg["models"], loaded.models):
+            alias = entry["alias"]
+            self.assertEqual(model.path, os.path.expanduser(entry["model"]), alias)
+            self.assertIn("--idle-sleep 60", " ".join(model.argv), alias)
+            own = " ".join(model.own_words)
+            if alias.startswith("qwen"):
+                self.assertIn("--conversation-cache-mib 16384", own, alias)
+                self.assertIn("--conversation-cache-disk-mib 65536", own, alias)
+            else:
+                self.assertIn("--conversation-cache-mib 2048", own, alias)
+                self.assertIn("--conversation-cache-disk-mib 16384", own, alias)
+            self.assertNotIn("--conversation-cache", " ".join(model.shared_words), alias)
+
+    def test_router_park_budget_is_half_the_ram(self):
+        # Half of MemTotal parks the switched-away entry; kB / 1024 / 2, rounded
+        # down. The other half stays for the running model's RAM experts and its
+        # conversation cache.
+        _, _, cfg = self.router_dry_run(LLM_SERVE_MEMINFO=self.meminfo("MemTotal:  1048575 kB\n"))
+        self.assertEqual(cfg["server"]["model-cache-mib"], 511)
+        # An explicit MODEL_CACHE_MIB always wins, 0 (parking off) included.
+        _, _, cfg = self.router_dry_run(MODEL_CACHE_MIB="4096",
+                                        LLM_SERVE_MEMINFO=self.meminfo("MemTotal:  1048575 kB\n"))
+        self.assertEqual(cfg["server"]["model-cache-mib"], 4096)
+        _, _, cfg = self.router_dry_run(MODEL_CACHE_MIB="0",
+                                        LLM_SERVE_MEMINFO=self.meminfo("MemTotal:  1048575 kB\n"))
+        self.assertNotIn("model-cache-mib", cfg["server"])
+
+    def test_router_park_budget_needs_memtotal(self):
+        # No silent fallback number: without a readable MemTotal the start is
+        # refused and the caller is told to set MODEL_CACHE_MIB.
+        for label, env in (("no lines", ""), ("no MemTotal", "MemFree:        1048576 kB\n"),
+                           ("no file", None)):
+            port = free_port()
+            if env is None:
+                fixture = str(self.tmp / "meminfo-missing")
+            else:
+                fixture = self.meminfo(env)
+            out = self.run_serve(port, profile="router", DRY_RUN="1",
+                                 BASALT_ROUTER_DIR=self.router_dir(marker=True),
+                                 LLM_SERVE_MEMINFO=fixture)
+            self.assertEqual(out.returncode, 1, f"{label}: {out.stdout}{out.stderr}")
+            self.assertIn(f"router: no MemTotal in {fixture}", out.stderr)
+            self.assertIn("set MODEL_CACHE_MIB", out.stderr)
+            self.assertNotIn("basalt-router.json", out.stdout)
+            self.assertNotIn(MARKER, out.stdout)
+
+    TWO_CARDS_STUB = ('#!/bin/sh\ncase "$*" in\n'
+                      '  *--query-gpu=index*) printf \'0\\n1\\n\' ;;\n'
+                      '  *) exit 1 ;;\nesac\n')
+    ONE_CARD_STUB = ('#!/bin/sh\ncase "$*" in\n'
+                     '  *--query-gpu=index*) printf \'0\\n\' ;;\n'
+                     '  *) exit 1 ;;\nesac\n')
+    NO_CARDS_STUB = "#!/bin/sh\necho 'NVIDIA-SMI has failed because it could not connect' >&2\nexit 1\n"
+
+    def test_router_cards_default_to_the_ones_present(self):
+        # Nothing machine-tuned is hard-coded: the lists come from nvidia-smi, and
+        # gpu-mode only appears when DeepSeek really spans two or more cards.
+        out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        by = {m["alias"]: m for m in self.router_config(out.stdout)["models"]}
+        self.assertEqual(by["deepseek-v4.1-flash"]["gpu"], "0,1")
+        self.assertEqual(by["deepseek-v4.1-flash"]["gpu-mode"], "split")
+        self.assertEqual(by["qwen3.8-flash-next"]["gpu"], "0")
+        self.assertEqual(by["qwen3.8-flash-next-vision"]["gpu"], "0")
+        out, _ = self.router_dry_run_without_cards(self.ONE_CARD_STUB)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        entry = self.router_config(out.stdout)["models"][0]
+        self.assertEqual(entry["gpu"], "0")
+        self.assertNotIn("gpu-mode", entry, "Basalt refuses a mode on one card")
+        # no listing and no setting: one error, both variables named, nothing started
+        out, _ = self.router_dry_run_without_cards(self.NO_CARDS_STUB)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("router: nvidia-smi listed no cards: set ROUTER_DS_GPUS and ROUTER_QWEN_GPUS",
+                      out.stderr)
+        self.assertNotIn("basalt-router.json", out.stdout)
+        # naming one of them leaves only the other one to ask for
+        out, _ = self.router_dry_run_without_cards(self.NO_CARDS_STUB, ROUTER_DS_GPUS="0")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("set ROUTER_QWEN_GPUS", out.stderr)
+        self.assertNotIn("ROUTER_DS_GPUS and", out.stderr)
+
+    def test_router_card_settings_win_and_are_checked(self):
+        # An explicit list beats the machine in both directions ...
+        out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB,
+                                                   ROUTER_DS_GPUS="1", ROUTER_QWEN_GPUS="all")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        by = {m["alias"]: m for m in self.router_config(out.stdout)["models"]}
+        self.assertEqual(by["deepseek-v4.1-flash"]["gpu"], "1")
+        self.assertNotIn("gpu-mode", by["deepseek-v4.1-flash"])
+        self.assertEqual(by["qwen3.8-flash-next"]["gpu"], "all")
+        for name, value in (("ROUTER_DS_GPUS", "auto"), ("ROUTER_QWEN_GPUS", ""),
+                            ("ROUTER_DS_GPUS", "0;1"), ("ROUTER_QWEN_GPUS", "0 1")):
+            out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB, **{name: value})
+            self.assertEqual(out.returncode, 1, f"{name}={value}: {out.stdout}{out.stderr}")
+            self.assertIn(f"router: {name} must be all or card numbers like 0 or 0,1",
+                          out.stderr)
+            self.assertNotIn("basalt-router.json", out.stdout)
+
+    def test_router_card_setting_is_checked_before_any_gpu_wait(self):
+        # A typo in a card list is not a busy GPU: it has to be reported on the spot.
+        # Without DRY_RUN here, because the wait only happens on a real start: the
+        # stub nvidia-smi records every call, so a check that moved back down the
+        # script shows up as calls, a waited-out GPU_WAIT_S and a LOG_DIR.
+        calls = self.tmp / "nvidia-calls"
+        self.install_nvidia_stub(f'#!/bin/sh\necho "$@" >> "{calls}"\nprintf "0\\n"\n')
+        for name, value in (("ROUTER_DS_GPUS", "0;1"), ("ROUTER_QWEN_GPUS", "auto")):
+            cards = {"ROUTER_DS_GPUS": "0", "ROUTER_QWEN_GPUS": "0"}
+            cards[name] = value
+            out = subprocess.run(
+                [str(SCRIPT), "-d", "router"], capture_output=True, text=True, timeout=30,
+                env=self.serve_env(free_port(), BASALT_ROUTER_DIR=self.router_dir(marker=True),
+                                   MODEL_CACHE_MIB="1024", GPU_WAIT_S="3", **cards))
+            self.assertEqual(out.returncode, 1, f"{name}={value}: {out.stdout}{out.stderr}")
+            self.assertIn(f"router: {name} must be all or card numbers like 0 or 0,1", out.stderr)
+            self.assertNotIn(MARKER, out.stdout, f"{name}={value}: basalt was started")
+        self.assertFalse(calls.exists(), "nvidia-smi was asked about the GPU")
+        self.assertFalse(self.logs.exists(), "LOG_DIR was created for a value that was never valid")
+
+    def test_router_vision_card_must_be_one_of_the_entrys_cards(self):
+        # VISION=<card> says which card decodes the pictures, and two entries carry
+        # VISION, so the card has to be in both lists.
+        stub = self.TWO_CARDS_STUB
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="1", VISION="0")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("VISION=0 must name a card of the DeepSeek entry (ROUTER_DS_GPUS=1)",
+                      out.stderr)
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="0,1",
+                                                   ROUTER_QWEN_GPUS="1", VISION="0")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("VISION=0 must name a card of the Qwen -vision entry (ROUTER_QWEN_GPUS=1)",
+                      out.stderr)
+        # a card both entries have is fine, and lands in both entries
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="0,1", VISION="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        models = self.router_config(out.stdout)["models"]
+        self.assertEqual(models[0]["vision"], 0)
+        self.assertEqual(models[2]["vision"], 0)
+        # all cannot be checked, so it is taken on trust
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="all",
+                                                   ROUTER_QWEN_GPUS="all", VISION="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_router_vision_card_number_leading_zero(self):
+        # 01 is the card 1: the card check compares numbers, so the entry list needs
+        # no zeros, and the config gets the number too (base 10: 08 is 8, not an
+        # octal error and not the card 0).
+        stub = self.TWO_CARDS_STUB
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="0,1",
+                                                   ROUTER_QWEN_GPUS="1", VISION="01")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        models = self.router_config(out.stdout)["models"]
+        self.assertEqual(models[0]["vision"], 1)
+        self.assertEqual(models[2]["vision"], 1)
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="0,8",
+                                                   ROUTER_QWEN_GPUS="0,8", VISION="08")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.router_config(out.stdout)["models"][0]["vision"], 8)
+        # still refused when that card is not one of the entry's cards
+        out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="0", VISION="01")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("VISION=1 must name a card of the DeepSeek entry (ROUTER_DS_GPUS=0)",
+                      out.stderr)
+
+    def test_router_bad_values_refused(self):
+        # Each router setting is checked before anything starts, also DRY_RUN.
+        bad = {
+            "ROUTER_DS_PARALLEL": ("0", "9", "x", "1.5"),
+            "ROUTER_DS_CTX": ("0", "-1", "x", "716800.5"),
+            "ROUTER_QWEN_CTX": ("0", "-1", "x"),
+            "MODEL_CACHE_MIB": ("-1", "x", "1.5"),
+            "IDLE_SLEEP_S": ("-5", "x", "0.5"),
+        }
+        for name, values in bad.items():
+            for value in values:
+                router_dir = self.router_dir(marker=True)
+                out = self.run_serve(free_port(), profile="router", DRY_RUN="1",
+                                     BASALT_ROUTER_DIR=router_dir, **{name: value})
+                self.assertEqual(out.returncode, 1, f"{name}={value}: {out.stdout}{out.stderr}")
+                self.assertIn(f"router: {name} must be", out.stderr)
+                self.assertNotIn("basalt-router.json", out.stdout)
+                self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_router_needs_daemon(self):
+        # One router server holds both models and swaps them in the background,
+        # so a foreground start is refused before anything is written or launched.
+        out = self.run_serve(free_port(), profile="router",
+                             BASALT_ROUTER_DIR=self.router_dir(marker=True))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("llm-serve: router runs one background server for both models: "
+                      "use llm-serve -d router", out.stderr)
+        self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_router_missing_basalt_refused(self):
+        missing = self.tmp / "no-such-basalt"
+        out = self.run_serve(free_port(), profile="router", DRY_RUN="1",
+                             BASALT_ROUTER_DIR=str(missing))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn(f"router: not found: {missing}/bin/basalt (set BASALT_ROUTER_DIR)",
+                      out.stderr)
+        self.assertNotIn("basalt-router.json", out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_router_invalid_vision_refuses_before_starting(self):
+        # qwen's regex and message, prefixed with the profile name.
+        router_dir = self.router_dir(marker=True)
+        self.write_holders()
+        for bad in ("gpu", "-1", "1.5", "GPU0", "on"):
+            for dry in ("0", "1"):
+                # without -d the background-server refusal answers first (tested in
+                # test_router_needs_daemon), so the live run must pass -d to reach
+                # this check at all.
+                args = ["-d", "router"] if dry == "0" else ["router"]
+                out = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True,
+                                     timeout=30,
+                                     env=self.serve_env(free_port(), VISION=bad, DRY_RUN=dry,
+                                                        BASALT_ROUTER_DIR=router_dir))
+                self.assertEqual(out.returncode, 1, f"{bad!r}: {out.stdout}{out.stderr}")
+                self.assertIn("router: VISION must be off, dynamic, cpu or a GPU number",
+                              out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+                self.assertNotIn("basalt-router.json", out.stdout)
+        self.assertFalse(self.logs.exists())
+
+    def test_help_and_list_document_router_and_load(self):
+        # Both listings must name the new profile and the new subcommand, and say
+        # what makes the profile different: one entry loaded, the others parked,
+        # and image input picked by the alias the request names.
+        env = self.serve_env(free_port())
+        for args in (["--help"], ["--list"]):
+            out = subprocess.run([str(SCRIPT), *args], capture_output=True, text=True,
+                                 timeout=30, env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn("router", out.stdout)
+            self.assertIn("parked in RAM", out.stdout)
+            self.assertIn("-vision", out.stdout)
+            self.assertIn("load", out.stdout)
+            self.assertIn("needs -d", out.stdout)
+            self.assertIn("duo", out.stdout)   # duo stays available
+        help_text = subprocess.run([str(SCRIPT), "--help"], capture_output=True,
+                                   text=True, timeout=30, env=env).stdout
+        for knob in ("ROUTER_DS_PARALLEL", "ROUTER_DS_CTX", "ROUTER_QWEN_CTX",
+                     "MODEL_CACHE_MIB", "IDLE_SLEEP_S", "BASALT_ROUTER_DIR",
+                     "basalt-062", "llm-serve load <model>"):
+            self.assertIn(knob, help_text)
+
 
 class LlmServeStatsTest(unittest.TestCase):
     """--stats passes every --port it is given, in order, on to llm-stats."""
@@ -1907,6 +2444,25 @@ class LlmServeStatsTest(unittest.TestCase):
         self.fake_listener(9314, "/x/bin/basalt-helper")
         self.assertEqual(self.run_ports(), [])
 
+    def test_status_names_the_router_profile(self):
+        # A router holds both models, so its config name is what tells the profiles
+        # apart: the one model id a server answers /v1/models with must not turn it
+        # into qwen or deepseek (here it answers nothing at all: the fake server
+        # has no HTTP behind it, so the model column falls back to "-").
+        port = free_port()
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-router.json"))
+        self.stub_ss((port, pid))
+        out = subprocess.run(
+            [str(self.bin / "llm-serve"), "--status", "--port", str(port)],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                 "HOME": str(self.tmp / "home"),
+                 "LOG_DIR": str(self.logs)})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"== port {port} | engine Basalt | profile router | model -", out.stdout)
+        self.assertNotIn("profile qwen", out.stdout)
+
     def run_stop(self, *args):
         # --stop the way run_ports runs --ports: the same env, so the same stub
         # `ss` (only the pairs stub_ss wrote) first on PATH. A stub `pgrep` that
@@ -2029,9 +2585,18 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.ds_python = self.tmp / "basalt-ds-python"
         self.ds_python.write_text(f"#!/bin/sh\necho {MARKER}\n")
         self.ds_python.chmod(0o755)
+        # Same for the router build (router checks BASALT_ROUTER_DIR/bin/basalt).
+        self.router_dir = self.tmp / "basalt-router-dir"
+        (self.router_dir / "bin").mkdir(parents=True)
+        router_basalt = self.router_dir / "bin" / "basalt"
+        router_basalt.write_text(f"#!/bin/sh\necho {MARKER}\n")
+        router_basalt.chmod(0o755)
         # Temp opencode.json (never the real ~/.config one): llamacpp serves
-        # port_a, llamacpp2 serves port_b, both know deepseek-v4.1-flash;
-        # "other" on port_c has "models": [], a shape jq must never index.
+        # port_a and knows the three router aliases, plus the
+        # deepseek-v4.1-flash-vision entry an earlier router left behind - the
+        # sync must leave that one alone. llamacpp2 serves port_b with
+        # deepseek-v4.1-flash only; "other" on port_c has "models": [], a shape jq
+        # must never index.
         self.port_a = free_port()
         self.port_b = free_port()
         self.port_c = free_port()
@@ -2044,7 +2609,9 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                     "options": {"baseURL": f"http://127.0.0.1:{self.port_a}/v1"},
                     "models": {
                         "qwen3.8-flash-next": {"limit": {"context": 111}},
+                        "qwen3.8-flash-next-vision": {"limit": {"context": 111}},
                         "deepseek-v4.1-flash": {"limit": {"context": 111}},
+                        "deepseek-v4.1-flash-vision": {"limit": {"context": 111}},
                     },
                 },
                 "llamacpp2": {
@@ -2071,6 +2638,26 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         }
         base.update(env)
         return subprocess.run([str(SCRIPT), "deepseek"], capture_output=True,
+                              text=True, timeout=30, env=base)
+
+    def run_router(self, port, **env):
+        # router needs -d, so the stub's MARKER goes to its log file rather than
+        # to stdout; what stdout carries is the opencode sync report.
+        base = {
+            "PATH": f"{self.stub}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "MODELS": str(self.tmp / "models"),
+            "LOG_DIR": str(self.logs),
+            "PORT": str(port),
+            "BASALT_ROUTER_DIR": str(self.router_dir),
+            # the router's card default needs nvidia-smi, and this stub only
+            # answers enough for the GPU check to fail open: name the cards
+            "ROUTER_DS_GPUS": "0,1",
+            "ROUTER_QWEN_GPUS": "0",
+            "OPENCODE_CONFIG_FILE": str(self.cfg),
+        }
+        base.update(env)
+        return subprocess.run([str(SCRIPT), "-d", "router"], capture_output=True,
                               text=True, timeout=30, env=base)
 
     def test_opencode_sync_limit_updates_only_that_port(self):
@@ -2119,6 +2706,279 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.assertEqual(cfg["model"], "llamacpp2/deepseek-v4.1-flash")
         self.assertEqual(cfg["small_model"], "llamacpp2/deepseek-v4.1-flash")
         self.assertEqual(cfg["provider"]["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+
+    # The router serves three aliases from one server (DeepSeek with its image
+    # encoder, Qwen with and without it): the default sync must give opencode
+    # DeepSeek as the default model and one context limit per alias.
+
+    def test_router_sync_sets_every_limit(self):
+        out = self.run_router(self.port_a)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Profile: router", out.stdout)
+        self.assertIn("opencode: default model -> llamacpp/deepseek-v4.1-flash (ctx 716800)",
+                      out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next context -> 262144", out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 262144",
+                      out.stdout)
+        self.assertNotIn("deepseek-v4.1-flash-vision", out.stdout)
+        cfg = json.loads(self.cfg.read_text())
+        models = cfg["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+        # the entry an earlier router config had: no longer served, so not touched
+        self.assertEqual(models["deepseek-v4.1-flash-vision"]["limit"]["context"], 111)
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        self.assertEqual(cfg["model"], "llamacpp/deepseek-v4.1-flash")
+        self.assertEqual(cfg["small_model"], "llamacpp/deepseek-v4.1-flash")
+        # the other providers, on other ports, are left alone
+        self.assertEqual(cfg["provider"]["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 222)
+        self.assertEqual(cfg["provider"]["other"]["models"], [])
+
+    def test_router_sync_uses_the_ctx_overrides(self):
+        # The limits come from the same knobs the config is written from, and the
+        # two Qwen variants budget the same context.
+        out = self.run_router(self.port_a, ROUTER_DS_CTX="400000", ROUTER_QWEN_CTX="131072")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: default model -> llamacpp/deepseek-v4.1-flash (ctx 400000)",
+                      out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 131072",
+                      out.stdout)
+        models = json.loads(self.cfg.read_text())["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 400000)
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 131072)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 131072)
+
+    def test_router_sync_limit_updates_every_alias(self):
+        # OPENCODE_SYNC=limit is how a restarted router re-states its limits without
+        # touching opencode's default model: the two Qwen aliases have to move with
+        # the DeepSeek one, each to the context of its own model.
+        out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
+                              ROUTER_DS_CTX="400000", ROUTER_QWEN_CTX="131072")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: llamacpp/deepseek-v4.1-flash context -> 400000", out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next context -> 131072", out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 131072",
+                      out.stdout)
+        cfg = json.loads(self.cfg.read_text())
+        models = cfg["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 400000)
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 131072)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 131072)
+        # the stale entry of an earlier router: not served, so not touched
+        self.assertEqual(models["deepseek-v4.1-flash-vision"]["limit"]["context"], 111)
+        # a limit-only sync says nothing about the default model ...
+        self.assertEqual(cfg["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(cfg["small_model"], "llamacpp/qwen3.8-flash-next")
+        # ... and nothing about the providers on the other ports
+        self.assertEqual(cfg["provider"]["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 222)
+        self.assertEqual(cfg["provider"]["other"]["models"], [])
+
+    def test_router_sync_limit_waits_for_every_alias(self):
+        # One alias with no entry and nothing at all is written: half the port's
+        # aliases on their new limits and one still promising the old context is
+        # worse than all three still on the old ones.
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next-vision"]
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = self.cfg.read_bytes()
+        out = self.run_router(self.port_a, OPENCODE_SYNC="limit")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"no provider on port {self.port_a} has "
+                      "'qwen3.8-flash-next-vision'; context limit not updated.", out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_off_skips(self):
+        before = self.cfg.read_bytes()
+        out = self.run_router(self.port_a, OPENCODE_SYNC="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Profile: router", out.stdout)
+        self.assertNotIn("opencode:", out.stdout + out.stderr)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_other_port_untouched(self):
+        # A router on a port no provider points at: the same guard as every other
+        # profile, and nothing written.
+        before = self.cfg.read_bytes()
+        port = free_port()
+        out = self.run_router(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"points at http://127.0.0.1:{self.port_a}/v1, not port {port}",
+                      out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_missing_alias_untouched(self):
+        # Every alias must have an entry before anything is written. llamacpp2
+        # (port_b) knows only deepseek-v4.1-flash, so the first alias after the
+        # default has no entry; OPENCODE_PROVIDER names the provider being synced.
+        before = self.cfg.read_bytes()
+        out = self.run_router(self.port_b, OPENCODE_PROVIDER="llamacpp2")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Profile: router", out.stdout)
+        self.assertIn("opencode: no 'llamacpp2/qwen3.8-flash-next' entry in", out.stderr)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_last_alias_missing_untouched(self):
+        # The guard is not just about the alias that comes first: dropping only
+        # the last one must leave the default and the other extra at their old
+        # limit as well, rather than syncing two of three.
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next-vision"]
+        self.cfg.write_text(json.dumps(cfg))
+        before = self.cfg.read_bytes()
+        out = self.run_router(self.port_a)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: no 'llamacpp/qwen3.8-flash-next-vision' entry in", out.stderr)
+        self.assertNotIn("default model ->", out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_qwen_vision_pack_link(self):
+        # Basalt refuses one pack file under two entries, so the Qwen vision entry
+        # reads it through a symlink next to its conversation cache. It is created
+        # on a real start, never under DRY_RUN, and never past a missing pack.
+        pack = (self.tmp / "models/qwen3.8-unsloth-v3.1/basalt/Qwen3.8-FN-UD-Q4_K_XL.basalt")
+        link = (self.tmp / "home/.cache/basalt/qwen-vision/Qwen3.8-FN-UD-Q4_K_XL.vision.basalt")
+        cache_root = link.parent
+        # no pack yet: nothing is linked, and the start is not blamed for it
+        out = self.run_router(free_port(), OPENCODE_SYNC="0", DRY_RUN="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(str(link), out.stdout)
+        self.assertFalse(cache_root.exists())
+        out = self.run_router(free_port(), OPENCODE_SYNC="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(cache_root.exists(), "a dangling link would only hide Basalt's error")
+        pack.parent.mkdir(parents=True)
+        pack.write_text("pack\n")
+        out = self.run_router(free_port(), OPENCODE_SYNC="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertTrue(link.is_symlink(), f"{link} is not a symlink")
+        self.assertEqual(Path(os.readlink(link)), pack)
+
+
+class LlmServeLoadTest(unittest.TestCase):
+    """`llm-serve load <model>` posts that model to the router's /v1/load."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="llm-serve-load-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.stub = self.tmp / "stub"
+        self.stub.mkdir()
+        self.logs = self.tmp / "logs"
+        self.curl_args = self.tmp / "curl-args"
+
+    def env(self, port, **extra):
+        base = {
+            "PATH": f"{self.stub}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.tmp / "home"),
+            "LOG_DIR": str(self.logs),
+            "PORT": str(port),
+        }
+        base.update(extra)
+        return base
+
+    def run_load(self, port, *args, **env):
+        return subprocess.run([str(SCRIPT), "load", *args], capture_output=True,
+                              text=True, timeout=30, env=self.env(port, **env))
+
+    def test_load_without_model_prints_usage(self):
+        # Also proves "load" is a subcommand, not a profile name.
+        out = self.run_load(free_port())
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("Usage: llm-serve load <model>", out.stderr)
+        self.assertNotIn("Unknown profile", out.stderr)
+        self.assertFalse(self.logs.exists())
+
+    def test_load_dry_run_prints_the_request(self):
+        port = free_port()
+        out = self.run_load(port, "qwen3.8-flash-next", DRY_RUN="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"curl -sS --fail-with-body -m 10 -X POST http://127.0.0.1:{port}/v1/load",
+                      out.stdout)
+        self.assertTrue(out.stdout.endswith("\n"))
+        self.assertFalse(self.logs.exists())
+
+    def test_load_dry_run_line_can_be_pasted_back(self):
+        # The printed line is shell-quoted, so pasting it into a shell hands curl
+        # the JSON body as one argument instead of four.
+        curl = self.stub / "curl"
+        curl.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CURL_ARGS"\n')
+        curl.chmod(0o755)
+        port = free_port()
+        out = self.run_load(port, "qwen3.8-flash-next", DRY_RUN="1", CURL_ARGS=str(self.curl_args))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(self.curl_args.exists(), "DRY_RUN must only print")
+        pasted = subprocess.run(["bash", "-c", out.stdout], capture_output=True, text=True,
+                                timeout=30, env=self.env(port, CURL_ARGS=str(self.curl_args)))
+        self.assertEqual(pasted.returncode, 0, pasted.stdout + pasted.stderr)
+        self.assertIn('{"model": "qwen3.8-flash-next"}', self.curl_args.read_text().splitlines())
+
+    def test_load_refuses_a_port_that_is_not_one(self):
+        # PORT goes into the URL, so it is checked before the command is built.
+        curl = self.stub / "curl"
+        curl.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CURL_ARGS"\n')
+        curl.chmod(0o755)
+        for bad, why in (("x", "PORT must be a number"), ("99999", "PORT must be between 1 and 65535")):
+            out = self.run_load(bad, "qwen3.8-flash-next", DRY_RUN="1", CURL_ARGS=str(self.curl_args))
+            self.assertEqual(out.returncode, 1, f"PORT={bad}: {out.stdout}{out.stderr}")
+            self.assertIn(f"load: {why}", out.stderr)
+            self.assertEqual(out.stdout, "")
+            self.assertFalse(self.curl_args.exists())
+
+    def test_load_posts_to_the_router_and_prints_the_reply(self):
+        # A stub curl records the argv and answers, so nothing is contacted.
+        curl = self.stub / "curl"
+        curl.write_text(
+            '#!/bin/sh\n'
+            'printf \'%s\\n\' "$@" > "$CURL_ARGS"\n'
+            'echo \'{"model":"qwen3.8-flash-next","loaded":true}\'\n'
+        )
+        curl.chmod(0o755)
+        port = free_port()
+        out = self.run_load(port, "qwen3.8-flash-next", CURL_ARGS=str(self.curl_args))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('"loaded":true', out.stdout)
+        argv = self.curl_args.read_text().splitlines()
+        self.assertIn("-X", argv)
+        self.assertIn("POST", argv)
+        self.assertIn("--fail-with-body", argv)   # an HTTP error must not exit 0
+        self.assertIn(f"http://127.0.0.1:{port}/v1/load", argv)
+        self.assertIn('{"model": "qwen3.8-flash-next"}', argv)
+        self.assertEqual(argv[argv.index("-m") + 1], "10")   # a hung router cannot block us
+
+    def test_load_exits_with_the_failed_request(self):
+        # A router that is not running must not look like a swap that happened:
+        # curl's failure is llm-serve's exit status, and its error still shows.
+        curl = self.stub / "curl"
+        curl.write_text('#!/bin/sh\n'
+                        'echo "curl: (7) Failed to connect to 127.0.0.1 port 8000" >&2\n'
+                        'exit 7\n')
+        curl.chmod(0o755)
+        out = self.run_load(free_port(), "qwen3.8-flash-next")
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Failed to connect", out.stderr)
+        self.assertEqual(out.stdout, "")
+
+    def test_load_http_error_exits_non_zero_and_shows_the_body(self):
+        # --fail-with-body: a 404 (unknown model) or 503 (not ready) is curl exit 22
+        # with the server's body on stdout. Without the flag curl exits 0 here and
+        # llm-serve would report a swap that never happened.
+        curl = self.stub / "curl"
+        curl.write_text('#!/bin/sh\n'
+                        'echo \'{"error":"model not found"}\'\n'
+                        'exit 22\n')
+        curl.chmod(0o755)
+        out = self.run_load(free_port(), "qwen3.8-flash-next")
+        self.assertEqual(out.returncode, 22, out.stdout + out.stderr)
+        self.assertIn('"model not found"', out.stdout)
+
+    def test_load_refuses_a_name_that_is_not_an_alias(self):
+        # The model goes into a JSON body: a quote or a space would break it.
+        for bad in ('qwen"', "two words", "-m", ".."):
+            out = self.run_load(free_port(), bad, DRY_RUN="1")
+            self.assertEqual(out.returncode, 1, f"{bad!r}: {out.stdout}{out.stderr}")
+            self.assertIn("must be a model alias", out.stderr)
+            self.assertNotIn("curl", out.stdout)
+        self.assertFalse(self.logs.exists())
 
 
 if __name__ == "__main__":
