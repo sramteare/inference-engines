@@ -1816,7 +1816,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             self.assertEqual(entry["gpu"], "0", alias)
             self.assertNotIn("gpu-mode", entry, alias)
             self.assertEqual(entry["kv"], "int8", alias)
-            self.assertEqual(entry["parallel"], 4, alias)
+            self.assertEqual(entry["parallel"], 2, alias)
             self.assertNotIn("slot-full-context", entry, alias)
             self.assertEqual(entry["max-context"], 262144, alias)
             self.assertIs(entry["resident-experts"], True, alias)
@@ -1876,7 +1876,9 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
             self.assertEqual(by[alias]["gpu"], "0,1", alias)
             self.assertEqual(by[alias]["gpu-mode"], "split", alias)
-            self.assertEqual(by[alias]["parallel"], 4, alias)
+            # an explicit multi-card list wins the split mode, but the slots keep
+            # the default 2 unless ROUTER_QWEN_PARALLEL names otherwise
+            self.assertEqual(by[alias]["parallel"], 2, alias)
             self.assertNotIn("slot-full-context", by[alias], alias)
             self.assertEqual(by[alias]["max-context"], 65536, alias)
         self.assertEqual(by["qwen3.8-flash-next"]["vision"], "off")
@@ -2000,18 +2002,59 @@ class LlmServeGpuWaitTest(unittest.TestCase):
 
     @unittest.skipUnless(Path(BASALT_TREE, "serve", "config.py").is_file(),
                          f"no Basalt tree with serve/config.py at {BASALT_TREE}")
-    def test_router_split_default_config_loads_in_basalt(self):
+    def test_router_default_config_loads_in_basalt(self):
         # The loader test above pins the card lists, so Basalt's parser never sees
-        # the new default: Qwen split over every card nvidia-smi lists, 4 slots.
-        # Nothing machine-tuned here: the cards come from the two-card stub and
-        # the mode and the slots are the defaults; Basalt has to take that file.
+        # the defaults: DeepSeek split over every card nvidia-smi lists, Qwen on
+        # the first card with 2 slots. Nothing machine-tuned here: the cards come
+        # from the two-card stub, the mode and the slots are the defaults; Basalt
+        # has to take that file.
         out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        cfg = self.router_config(out.stdout)
+        deepseek, qwen, qwen_vision = cfg["models"]
+        self.assertEqual(deepseek["gpu"], "0,1")
+        self.assertEqual(deepseek["gpu-mode"], "split")
+        for entry in (qwen, qwen_vision):
+            self.assertEqual(entry["gpu"], "0", entry["alias"])
+            self.assertNotIn("gpu-mode", entry, entry["alias"])
+            self.assertEqual(entry["parallel"], 2, entry["alias"])
+        path = os.path.join(self.tmp, "basalt-router.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+        sys.path.insert(0, BASALT_TREE)
+        try:
+            from serve import config as serve_config
+            loaded = serve_config.load_config_file(path, serve_config.build_parser())
+        finally:
+            sys.path.remove(BASALT_TREE)
+        self.assertEqual(len(loaded.models), 3)
+        for entry, model in zip(cfg["models"], loaded.models):
+            alias = entry["alias"]
+            words = " ".join(model.argv)
+            self.assertIn(f'--gpu {entry["gpu"]}', words, alias)
+            self.assertIn(f'--parallel {entry["parallel"]}', words, alias)
+            if alias.startswith("deepseek"):
+                self.assertIn("--gpu-mode split", words, alias)
+            else:
+                self.assertNotIn("--gpu-mode", words, alias)
+
+    @unittest.skipUnless(Path(BASALT_TREE, "serve", "config.py").is_file(),
+                         f"no Basalt tree with serve/config.py at {BASALT_TREE}")
+    def test_router_explicit_split_config_loads_in_basalt(self):
+        # The split path stays available on request: an explicit ROUTER_QWEN_GPUS
+        # with the stub's two cards writes gpu-mode split into both Qwen entries,
+        # and their slots stay at the default 2; Basalt's parser has to take that
+        # file too.
+        out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB,
+                                                   ROUTER_QWEN_GPUS="0,1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         cfg = self.router_config(out.stdout)
         for entry in cfg["models"]:
             self.assertEqual(entry["gpu"], "0,1", entry["alias"])
             self.assertEqual(entry["gpu-mode"], "split", entry["alias"])
-        path = os.path.join(self.tmp, "basalt-router.json")
+            self.assertEqual(entry["parallel"], 2 if entry["alias"].startswith("qwen") else 3,
+                             entry["alias"])
+        path = os.path.join(self.tmp, "basalt-router-split.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
         sys.path.insert(0, BASALT_TREE)
@@ -2074,25 +2117,30 @@ class LlmServeGpuWaitTest(unittest.TestCase):
 
     def test_router_cards_default_to_the_ones_present(self):
         # Nothing machine-tuned is hard-coded: the lists come from nvidia-smi, and
-        # gpu-mode only appears when an entry really spans two or more cards.
+        # gpu-mode only appears when an entry really spans two or more cards. The
+        # Qwen default is the first card: Basalt 0.6.2 never parks a split Qwen
+        # entry and keeps no on-disk conversation cache for it.
         out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         by = {m["alias"]: m for m in self.router_config(out.stdout)["models"]}
         self.assertEqual(by["deepseek-v4.1-flash"]["gpu"], "0,1")
         self.assertEqual(by["deepseek-v4.1-flash"]["gpu-mode"], "split")
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
-            self.assertEqual(by[alias]["gpu"], "0,1", alias)
-            self.assertEqual(by[alias]["gpu-mode"], "split", alias)
-            self.assertEqual(by[alias]["parallel"], 4, alias)
-        # an explicit single card beats the machine: one Qwen card with no mode
-        # while DeepSeek still spans every card the stub lists
-        out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB, ROUTER_QWEN_GPUS="0")
+            self.assertEqual(by[alias]["gpu"], "0", alias)
+            self.assertNotIn("gpu-mode", by[alias], alias)
+            self.assertEqual(by[alias]["parallel"], 2, alias)
+        # an explicit multi-card list beats the machine: both Qwen entries span
+        # the stub's cards with the split mode, and ROUTER_QWEN_PARALLEL=4 reaches
+        # them while DeepSeek keeps its own defaults
+        out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB,
+                                                   ROUTER_QWEN_GPUS="0,1",
+                                                   ROUTER_QWEN_PARALLEL="4")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         by = {m["alias"]: m for m in self.router_config(out.stdout)["models"]}
         self.assertEqual(by["deepseek-v4.1-flash"]["gpu-mode"], "split")
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
-            self.assertEqual(by[alias]["gpu"], "0", alias)
-            self.assertNotIn("gpu-mode", by[alias], alias)
+            self.assertEqual(by[alias]["gpu"], "0,1", alias)
+            self.assertEqual(by[alias]["gpu-mode"], "split", alias)
             self.assertEqual(by[alias]["parallel"], 4, alias)
         out, _ = self.router_dry_run_without_cards(self.ONE_CARD_STUB)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2111,14 +2159,17 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertIn("set ROUTER_QWEN_GPUS", out.stderr)
         self.assertNotIn("ROUTER_DS_GPUS and", out.stderr)
 
-    def test_router_three_cards_span_every_entry(self):
-        # Every card means every card: three cards listed by nvidia-smi reach all
-        # three entries, and every entry that spans them gets the split mode.
+    def test_router_three_cards_keep_qwen_on_the_first_card(self):
+        # DeepSeek spans every card nvidia-smi lists and gets the split mode;
+        # Qwen stays on the first card, with no mode, even when more are listed.
         out, _ = self.router_dry_run_without_cards(self.THREE_CARDS_STUB)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        for entry in self.router_config(out.stdout)["models"]:
-            self.assertEqual(entry["gpu"], "0,1,2", entry["alias"])
-            self.assertEqual(entry["gpu-mode"], "split", entry["alias"])
+        by = {m["alias"]: m for m in self.router_config(out.stdout)["models"]}
+        self.assertEqual(by["deepseek-v4.1-flash"]["gpu"], "0,1,2")
+        self.assertEqual(by["deepseek-v4.1-flash"]["gpu-mode"], "split")
+        for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
+            self.assertEqual(by[alias]["gpu"], "0", alias)
+            self.assertNotIn("gpu-mode", by[alias], alias)
 
     def test_router_card_settings_win_and_are_checked(self):
         # An explicit list beats the machine in both directions ...
@@ -2200,6 +2251,22 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         out, _ = self.router_dry_run_without_cards(stub, ROUTER_DS_GPUS="all",
                                                    ROUTER_QWEN_GPUS="all", VISION="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_router_vision_card_outside_the_qwen_default_card(self):
+        # With both card lists left to the machine, Qwen gets only the first card
+        # the stub lists, so VISION=1 names a card the Qwen -vision entry does
+        # not have: refused with that entry named, and nothing started.
+        self.install_nvidia_stub(self.TWO_CARDS_STUB)
+        port = free_port()
+        out = self.run_serve(port, profile="router", DRY_RUN="1",
+                             BASALT_ROUTER_DIR=self.router_dir(marker=True),
+                             LLM_SERVE_MEMINFO=self.meminfo("MemTotal:  1048576 kB\n"),
+                             VISION="1")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("VISION=1 must name a card of the Qwen -vision entry (ROUTER_QWEN_GPUS=0)",
+                      out.stderr)
+        self.assertNotIn("basalt-router.json", out.stdout)
+        self.assertNotIn(MARKER, out.stdout, "basalt was started")
 
     def test_router_vision_card_number_leading_zero(self):
         # 01 is the card 1: the card check compares numbers, so the entry list needs

@@ -105,12 +105,13 @@ so that checkout must stay),
 version 2 config),
 `ROUTER_DS_GPUS` and `ROUTER_QWEN_GPUS` (router: the cards each entry gets, nvidia-smi
 numbers like `0,1` — the first is the main card — or `all`; default: every card
-nvidia-smi lists for both, so nothing machine-tuned is
+nvidia-smi lists for DeepSeek, the first card for Qwen, so nothing machine-tuned is
 hard-coded, and a start is refused with a named variable when nvidia-smi cannot answer
 at all. `gpu-mode: split` is written for an entry only when its list has two or more
-cards),
+cards — on Basalt 0.6.2 a split Qwen entry is never parked and has no on-disk
+conversation cache, so every swap back reloads it and its conversations are lost),
 `ROUTER_DS_PARALLEL` and `ROUTER_QWEN_PARALLEL` (router: DeepSeek and Qwen batch slots,
-1-8, default 3 and 4; `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
+1-8, default 3 and 2; `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
 `ROUTER_QWEN_CTX` (default 262144) are the two contexts, one per model (the two Qwen
 entries share `ROUTER_QWEN_CTX`), so `CTX` does not apply to `router`; `MODEL_CACHE_MIB`
 (MiB of RAM that parks the entry the router switched away from with its
