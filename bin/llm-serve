@@ -532,7 +532,7 @@ EOF
       return 0
     fi
 
-    local i engine elabel profile model alias
+    local i engine elabel profile model alias models_json listed active_model
     for i in "${!TARGETS[@]}"; do
       cmd="${CMDS[$i]}"
       engine="auto"; elabel="unknown"; profile="-"
@@ -550,7 +550,18 @@ EOF
       esac
       model=""
       if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        model="$(curl -s -m 2 "http://127.0.0.1:${PORTS[$i]}/v1/models" | jq -r '.data[0].id // empty' 2>/dev/null || true)"
+        models_json="$(curl -s -m 2 "http://127.0.0.1:${PORTS[$i]}/v1/models" || true)"
+        model="$(printf '%s' "$models_json" | jq -r '.data[0].id // empty' 2>/dev/null || true)"
+        # a router lists every model it can serve, not just the loaded one: /props names
+        # the active one, and it replaces data[0] only when it names one of the listed ids.
+        listed="$(printf '%s' "$models_json" | jq -r '.data | length' 2>/dev/null || true)"
+        if [[ "$listed" =~ ^[0-9]+$ ]] && (( listed > 1 )); then
+          active_model="$(curl -s -m 2 "http://127.0.0.1:${PORTS[$i]}/props" | jq -r '.model_alias // empty' 2>/dev/null || true)"
+          if [[ -n "$active_model" ]] \
+            && printf '%s' "$models_json" | jq -e --arg m "$active_model" '[.data[]?.id] | index($m)' >/dev/null 2>&1; then
+            model="$active_model"
+          fi
+        fi
       fi
       alias="$(printf '%s' "$cmd" | grep -oE -- '--alias [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
       [[ -n "$model" ]] || model="$alias"
@@ -1438,13 +1449,15 @@ EOF
                    + (if $mcache > 0 then {"model-cache-mib": $mcache} else {} end))}' > "$CONFIG_TMP"
       RUN_CWD="$BASALT_ROUTER_DIR"
       CMD=("$BASALT_ROUTER_DIR/bin/basalt" serve --config "$CONFIG" "$@")
-      # opencode's default becomes DeepSeek (the stronger model of the two); the
-      # three aliases are served on this one port, each with the context limit of
-      # its own model, so both Qwen variants budget the same context.
-      SYNC_ALIAS="deepseek-v4.1-flash"
-      SYNC_CTX="$ROUTER_DS_CTX"
-      SYNC_EXTRA_ALIASES=("qwen3.8-flash-next" "qwen3.8-flash-next-vision")
-      SYNC_EXTRA_CTXS=("$ROUTER_QWEN_CTX" "$ROUTER_QWEN_CTX")
+      # opencode's default becomes text-only Qwen: the router runs one model at a
+      # time, so any other default would make opencode's small_model (title
+      # requests) swap models on every run. The three aliases are served on this
+      # one port, each with the context limit of its own model, so both Qwen
+      # variants budget the same context.
+      SYNC_ALIAS="qwen3.8-flash-next"
+      SYNC_CTX="$ROUTER_QWEN_CTX"
+      SYNC_EXTRA_ALIASES=("deepseek-v4.1-flash" "qwen3.8-flash-next-vision")
+      SYNC_EXTRA_CTXS=("$ROUTER_DS_CTX" "$ROUTER_QWEN_CTX")
       ;;
     *)
       echo "Unknown profile or flag: $PROFILE (try: llm-serve --help)" >&2

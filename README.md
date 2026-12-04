@@ -156,7 +156,8 @@ to the profile's alias, and that model's context limit to the `-c` in use, every
 time it starts a server. Each profile's `--alias` must have a matching entry
 under the `llamacpp` provider: see `opencode/llamacpp-provider.json`.
 `router` is the one profile with three aliases on one port: it sets the default to
-`deepseek-v4.1-flash` and gives every alias the context limit of its model
+`qwen3.8-flash-next` (the router runs one model at a time, and any other default would make
+opencode's small_model swap models on every run) and gives every alias the context limit of its model
 (`ROUTER_DS_CTX` for DeepSeek, `ROUTER_QWEN_CTX` for both Qwen aliases), so picking
 the `-vision` alias in opencode asks that router for image input. All three need an
 entry under the provider: if one is missing, nothing is synced and `llm-serve` says
