@@ -120,7 +120,12 @@ conversations, `0` turns that off; default: half of the machine's RAM, `MemTotal
 cache, and Basalt does not park a model bigger than the budget: it reloads it, and
 its conversations come back from the disk cache) and `IDLE_SLEEP_S` (default 0 = off;
 Basalt's `idle-sleep`, seconds, written under `engine` where Basalt 0.6 expects it)
-round out the router's settings. `router` reads the
+round out the router's settings. `ROUTER_QWEN4=1` (default 0) adds a fourth entry,
+Qwen4-35B-A3B (alias `qwen4-35b-a3b`), last in the list with DeepSeek still loaded at
+start: its batch slots are `ROUTER_QWEN4_PARALLEL` (default 2), its context
+`ROUTER_QWEN4_CTX` (default 262144) and `QWEN4_PACK` names its model file. It needs a
+Basalt tree that runs Qwen4 — one whose `bin/basalt` lists `--max-running` — and is
+refused on an older tree. `router` reads the
 `CONV_CACHE_*` knobs per model: each entry carries the budget of its own model - the
 deepseek profile's numbers for DeepSeek, the qwen profile's for each Qwen entry - and an
 explicit `CONV_CACHE_*` is written into all three entries, so nothing about the

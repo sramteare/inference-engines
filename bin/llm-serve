@@ -311,6 +311,19 @@ Environment overrides:
                      entry (default: 716800)
   ROUTER_QWEN_CTX=N  router: Qwen max-context, and the context limit opencode is given for both
                      of its aliases (default: 262144)
+  ROUTER_QWEN4=0|1
+                     router: add a fourth entry, Qwen4-35B-A3B (alias qwen4-35b-a3b), last in the
+                     list; the entry loaded at start stays DeepSeek. Needs a Basalt tree that runs
+                     Qwen4 (its bin/basalt lists --max-running); default 0
+  ROUTER_QWEN4_PARALLEL=N
+                     router: the Qwen4 entry's batch slots (max-running), 1-8 (default 2); only read
+                     when ROUTER_QWEN4=1
+  ROUTER_QWEN4_CTX=N
+                     router: the Qwen4 entry's max-context, and the context limit opencode is given
+                     for its alias (default: 262144); only read when ROUTER_QWEN4=1
+  QWEN4_PACK=FILE
+                     router: the Qwen4 model file (default: $MODELS/qwen4-35b-a3b/basalt/
+                     Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt)
   MODEL_CACHE_MIB=N  router: MiB of RAM that parks the entry the router switched away from, with
                      its conversations, so switching back does not read it from disk again; 0
                      turns it off. Default: half of the machine's RAM (MemTotal/2) - the other half
@@ -853,6 +866,9 @@ EOF
     ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-2}"
     ROUTER_DS_CTX="${ROUTER_DS_CTX:-716800}"
     ROUTER_QWEN_CTX="${ROUTER_QWEN_CTX:-262144}"
+    ROUTER_QWEN4="${ROUTER_QWEN4:-0}"
+    ROUTER_QWEN4_PARALLEL="${ROUTER_QWEN4_PARALLEL:-2}"
+    ROUTER_QWEN4_CTX="${ROUTER_QWEN4_CTX:-262144}"
     IDLE_SLEEP_S="${IDLE_SLEEP_S:-0}"
     # Half of the machine's RAM parks the entry that was switched away from; the
     # other half stays for the running model's RAM experts and its conversation
@@ -890,6 +906,18 @@ EOF
       echo "llm-serve: router: ROUTER_QWEN_CTX must be a positive integer of at most 9 digits (got: $ROUTER_QWEN_CTX)" >&2
       return 1
     fi
+    if [[ ! "$ROUTER_QWEN4" =~ ^[01]$ ]]; then
+      echo "llm-serve: router: ROUTER_QWEN4 must be 0 or 1 (got: $ROUTER_QWEN4)" >&2
+      return 1
+    fi
+    if [[ ! "$ROUTER_QWEN4_PARALLEL" =~ ^[1-8]$ ]]; then
+      echo "llm-serve: router: ROUTER_QWEN4_PARALLEL must be a number from 1 to 8 (got: $ROUTER_QWEN4_PARALLEL)" >&2
+      return 1
+    fi
+    if [[ ! "$ROUTER_QWEN4_CTX" =~ ^[1-9][0-9]{0,8}$ ]]; then
+      echo "llm-serve: router: ROUTER_QWEN4_CTX must be a positive integer of at most 9 digits (got: $ROUTER_QWEN4_CTX)" >&2
+      return 1
+    fi
     # 0 turns the RAM parking tier off; anything else must park at least 1 MiB.
     if [[ ! "$MODEL_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
       echo "llm-serve: router: MODEL_CACHE_MIB must be 0 (off) or a positive integer of at most 9 digits (got: $MODEL_CACHE_MIB)" >&2
@@ -910,6 +938,50 @@ EOF
     fi
     if [[ -n "$qw_gpus_set" && ! "$ROUTER_QWEN_GPUS" =~ ^(all|[0-9]+(,[0-9]+)*)$ ]]; then
       echo "llm-serve: router: ROUTER_QWEN_GPUS must be all or card numbers like 0 or 0,1 (got: $ROUTER_QWEN_GPUS)" >&2
+      return 1
+    fi
+    # A missing bin/basalt has nothing to probe, so the not-found message below
+    # reports it - including under ROUTER_QWEN4=1, which would otherwise get a
+    # misleading "needs a Basalt tree" refusal for a tree that is not there at all.
+    # This check has to run before any GPU wait or start, so it lives here rather
+    # than down at the launch site.
+    if [[ ! -x "$BASALT_ROUTER_DIR/bin/basalt" ]]; then
+      echo "router: not found: $BASALT_ROUTER_DIR/bin/basalt (set BASALT_ROUTER_DIR)" >&2
+      return 1
+    fi
+    # The Qwen and DeepSeek entries' slot key follows the engine: a tree whose
+    # bin/basalt lists --max-running takes "max-running" for them, an older tree
+    # keeps "parallel". A --list-flags that fails or prints
+    # nothing counts as no --max-running. Run once here, before any GPU wait, under
+    # a timeout so a hung binary cannot hang llm-serve. No --foreground here (nvsmi
+    # keeps it): timeout must kill the whole process group, or a child of the binary
+    # still holding stdout can hang the substitution past the timeout.
+    local router_has_max_running=false
+    local router_flags=""
+    if command -v timeout >/dev/null 2>&1; then
+      router_flags="$(timeout --kill-after=2 10 \
+        "$BASALT_ROUTER_DIR/bin/basalt" --list-flags 2>/dev/null || true)"
+    else
+      router_flags="$("$BASALT_ROUTER_DIR/bin/basalt" --list-flags 2>/dev/null || true)"
+    fi
+    # Match --max-running as a whole flag, not a substring: --max-running-foo is a
+    # different flag, and a tree listing only that is still an older engine. Split
+    # on whitespace only (set -f): help text can carry glob characters like * or
+    # [N], which must not expand to the files of the working directory.
+    local flag
+    set -f
+    for flag in $router_flags; do
+      if [[ "$flag" == "--max-running" ]]; then
+        router_has_max_running=true
+        break
+      fi
+    done
+    set +f
+    # ROUTER_QWEN4=1 adds the Qwen4 entry, whose slots come from its KV pool, so the
+    # engine must be one that runs Qwen4 (its bin/basalt lists --max-running). Refuse
+    # an older tree here, before any GPU wait, LOG_DIR or start.
+    if [[ "$ROUTER_QWEN4" == 1 && "$router_has_max_running" != true ]]; then
+      echo "llm-serve: router: ROUTER_QWEN4=1 needs a Basalt tree that runs Qwen4 (its bin/basalt lists --max-running): $BASALT_ROUTER_DIR does not; set BASALT_ROUTER_DIR" >&2
       return 1
     fi
   fi
@@ -1337,10 +1409,6 @@ EOF
       # the whole max-context by itself.
       [[ -n "$HOST_SET" ]] || HOST="127.0.0.1"
       CONFIG="$LOG_DIR/basalt-router.json"
-      if [[ ! -x "$BASALT_ROUTER_DIR/bin/basalt" ]]; then
-        echo "router: not found: $BASALT_ROUTER_DIR/bin/basalt (set BASALT_ROUTER_DIR)" >&2
-        return 1
-      fi
       # Which cards each entry gets is a machine question, so the default comes from
       # the machine: DeepSeek spans every card it can see, Qwen stays on the first
       # one, because Basalt 0.6.2 never parks a split Qwen entry and keeps no
@@ -1412,6 +1480,8 @@ EOF
         echo "router: cannot link $qw_pack as $qw_vision_model" >&2
         return 1
       fi
+      # The Qwen4 entry's model file; QWEN4_PACK overrides the path.
+      local qwen4_pack="${QWEN4_PACK:-$MODELS/qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt}"
       CONFIG_TMP="$(mktemp)"
       jq -n \
         --arg ds_vision "$MODELS/deepseek-v41-1017/basalt/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.vision.basalt" \
@@ -1426,8 +1496,13 @@ EOF
         --argjson port "$PORT" \
         --argjson ds_par "$ROUTER_DS_PARALLEL" \
         --argjson qw_par "$ROUTER_QWEN_PARALLEL" \
+        --argjson max_running "$router_has_max_running" \
         --argjson ds_ctx "$ROUTER_DS_CTX" \
         --argjson qw_ctx "$ROUTER_QWEN_CTX" \
+        --arg q4_model "$qwen4_pack" \
+        --argjson q4_par "$ROUTER_QWEN4_PARALLEL" \
+        --argjson q4_ctx "$ROUTER_QWEN4_CTX" \
+        --argjson qwen4 "$ROUTER_QWEN4" \
         --argjson rsv "$(( VRAM_RESERVE_MIB + 700 ))" \
         --argjson mcache "$MODEL_CACHE_MIB" \
         --argjson idle "$IDLE_SLEEP_S" \
@@ -1446,13 +1521,20 @@ EOF
            + (if ($mib > 0 or $disk > 0) then {"conversation-cache-min-tokens": $min} else {} end)
            + (if $disk > 0 then {"conversation-cache-disk-mib": $disk} else {} end);
          def ds($alias; $model; $v):
-           {alias: $alias, model: $model, vision: $v, gpu: $ds_gpus, parallel: $ds_par,
-            "max-context": $ds_ctx}
+           {alias: $alias, model: $model, vision: $v, gpu: $ds_gpus}
+           + (if $max_running then {"max-running": $ds_par} else {"parallel": $ds_par} end)
+           + {"max-context": $ds_ctx}
            + (if $ds_mode != "" then {"gpu-mode": $ds_mode} else {} end);
          def qw($alias; $model; $v):
-           {alias: $alias, model: $model, vision: $v, gpu: $qw_gpus, kv: "int8", parallel: $qw_par,
-            "max-context": $qw_ctx, "resident-experts": true}
+           {alias: $alias, model: $model, vision: $v, gpu: $qw_gpus, kv: "int8"}
+           + (if $max_running then {"max-running": $qw_par} else {"parallel": $qw_par} end)
+           + {"max-context": $qw_ctx, "resident-experts": true}
            + (if $qw_mode != "" then {"gpu-mode": $qw_mode} else {} end);
+         def qw4($model):
+           {alias: "qwen4-35b-a3b", model: $model, vision: "off", gpu: $qw_gpus,
+            "max-running": $q4_par, "max-context": $q4_ctx, "reasoning-effort": "xhigh"}
+           + (if $qw_mode != "" then {"gpu-mode": $qw_mode} else {} end)
+           + cc($qw_cc_mib; $qw_cc_slots; $qw_cc_min; $qw_cc_disk);
          {version: 2,
           models: [ (ds("deepseek-v4.1-flash"; $ds_vision; vis)
                      + cc($ds_cc_mib; $ds_cc_slots; $ds_cc_min; $ds_cc_disk)),
@@ -1460,7 +1542,8 @@ EOF
                      + cc($qw_cc_mib; $qw_cc_slots; $qw_cc_min; $qw_cc_disk)),
                     (qw("qwen3.8-flash-next-vision"; $qw_vision_model; vis)
                      + cc($qw_cc_mib; $qw_cc_slots; $qw_cc_min; $qw_cc_disk)
-                     + {"conversation-cache-dir": $qw_vision_dir})],
+                     + {"conversation-cache-dir": $qw_vision_dir})]
+                     + (if $qwen4 == 1 then [qw4($q4_model)] else [] end),
           engine: ({"vram-reserve-mib": $rsv, "answer-room": 0}
                    # idle-sleep is a model option in Basalt 0.6: under "server" it refuses the config
                    + (if $idle > 0 then {"idle-sleep": $idle} else {} end)),
@@ -1470,13 +1553,19 @@ EOF
       CMD=("$BASALT_ROUTER_DIR/bin/basalt" serve --config "$CONFIG" "$@")
       # opencode's default becomes text-only Qwen: the router runs one model at a
       # time, so any other default would make opencode's small_model (title
-      # requests) swap models on every run. The three aliases are served on this
+      # requests) swap models on every run. The aliases are served on this
       # one port, each with the context limit of its own model, so both Qwen
-      # variants budget the same context.
+      # variants budget the same context. With ROUTER_QWEN4=1 the Qwen4 alias
+      # joins them, carrying its own context limit.
       SYNC_ALIAS="qwen3.8-flash-next"
       SYNC_CTX="$ROUTER_QWEN_CTX"
-      SYNC_EXTRA_ALIASES=("deepseek-v4.1-flash" "qwen3.8-flash-next-vision")
-      SYNC_EXTRA_CTXS=("$ROUTER_DS_CTX" "$ROUTER_QWEN_CTX")
+      if [[ "$ROUTER_QWEN4" == 1 ]]; then
+        SYNC_EXTRA_ALIASES=("deepseek-v4.1-flash" "qwen3.8-flash-next-vision" "qwen4-35b-a3b")
+        SYNC_EXTRA_CTXS=("$ROUTER_DS_CTX" "$ROUTER_QWEN_CTX" "$ROUTER_QWEN4_CTX")
+      else
+        SYNC_EXTRA_ALIASES=("deepseek-v4.1-flash" "qwen3.8-flash-next-vision")
+        SYNC_EXTRA_CTXS=("$ROUTER_DS_CTX" "$ROUTER_QWEN_CTX")
+      fi
       ;;
     *)
       echo "Unknown profile or flag: $PROFILE (try: llm-serve --help)" >&2
@@ -1503,10 +1592,18 @@ EOF
     if [[ "$sync" == limit ]]; then
       # One port can serve several aliases (router), each with the context limit of
       # its own model, so every alias that has a limit here gets its limit updated.
-      # As in the full sync: every alias is looked up before anything is written, so
-      # a missing entry cannot leave one model promising a stale context.
-      local -a lim_alias=() lim_ctx=() lim_providers=()
-      local i m2 providers p tmp
+      # A port can also serve the default alias from more than one provider (the
+      # real config has llamacpp and llamacpp2 both on :8000). An extra is created
+      # only when no provider on the port has it yet (a new router alias), and then
+      # in every provider that holds the default; one that any provider on the port
+      # already has is never created - llamacpp2 deliberately carries no vision
+      # alias while llamacpp does - it only gets its limit where it exists. The
+      # whole sync is a single write: the created entries and every limit are built
+      # in one jq run and the file is rewritten only if it succeeds, so a failed
+      # check writes nothing.
+      local -a lim_alias=() lim_ctx=() def_providers=() add_prov=() add_alias=() add_ctx=()
+      local -a new_alias=()
+      local i m2 providers p tmp def_list="" out_lim=""
       if [[ -n "$ctx" ]]; then
         lim_alias+=("$alias")
         lim_ctx+=("$ctx")
@@ -1518,34 +1615,93 @@ EOF
         lim_ctx+=("${SYNC_EXTRA_CTXS[i]}")
       done
       (( ${#lim_alias[@]} )) || return 0
-      for i in "${!lim_alias[@]}"; do
-        if ! providers="$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
+      # Every provider on this port that serves the default alias gets the new
+      # extras created from the default's entry (a copy carrying the extra's own
+      # id, name and context), so a new router alias does not stop the whole sync.
+      # The lookup yields one provider name per line - there can be several - and
+      # when no provider serves the default that is a real error and nothing is
+      # written.
+      if [[ -n "$ctx" ]]; then
+        if ! def_list="$(jq -r --arg m "$alias" --arg port "$PORT" '
             (.provider // {}) | to_entries[]
             | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
             | select(.value.models[$m]) | .key' "$cfg")"; then
           echo "opencode: cannot read $cfg; context limit not updated." >&2
           return 0
         fi
-        if [[ -z "$providers" ]]; then
-          echo "opencode: no provider on port $PORT has '${lim_alias[i]}'; context limit not updated."
+        if [[ -z "$def_list" ]]; then
+          echo "opencode: no provider on port $PORT has '$alias'; context limit not updated."
           return 0
         fi
-        lim_providers+=("$providers")
-      done
-      tmp="$(mktemp "$cfg.XXXXXX")"
-      if jq --arg port "$PORT" --arg more "${lim_alias[*]}" --arg more_ctx "${lim_ctx[*]}" '
-            ($more | split(" ")) as $m2 | ($more_ctx | split(" ")) as $c2
-            | .provider |= map_values(
-                if (.options.baseURL // "") | contains(":" + $port + "/")
-                then reduce range(0; $m2 | length) as $j (.;
-                       if .models[$m2[$j]]
-                       then .models[$m2[$j]].limit.context = ($c2[$j] | tonumber) else . end)
-                else . end)' "$cfg" >"$tmp"; then
-        cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
+        while read -r p; do
+          if [[ -n "$p" ]]; then def_providers+=("$p"); fi
+        done <<< "$def_list"
         for i in "${!lim_alias[@]}"; do
+          [[ "${lim_alias[i]}" != "$alias" ]] || continue
+          # Create an extra only when no provider on the port has it yet; one that
+          # any provider on the port already has is never created anywhere.
+          if [[ -z "$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
+                (.provider // {}) | to_entries[]
+                | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+                | select(.value.models[$m]) | .key' "$cfg")" ]]; then
+            new_alias+=("${lim_alias[i]}")
+            for p in "${def_providers[@]}"; do
+              add_prov+=("$p"); add_alias+=("${lim_alias[i]}"); add_ctx+=("${lim_ctx[i]}")
+            done
+          fi
+        done
+      fi
+      # One write for the whole sync: in every provider that holds the default,
+      # create the extras no provider on the port has, then set each alias's limit
+      # where the provider has that alias. The file is rewritten only if this jq
+      # succeeds; the checks above already returned on failure, so nothing is
+      # half-written.
+      tmp="$(mktemp "$cfg.XXXXXX")"
+      if jq --arg port "$PORT" --arg def "$alias" --arg addp "${add_prov[*]}" \
+            --arg new "${new_alias[*]}" \
+            --arg more "${lim_alias[*]}" --arg more_ctx "${lim_ctx[*]}" '
+            ($addp | split(" ")) as $ap
+            | ($new | if . == "" then [] else split(" ") end) as $nw
+            | ($more | split(" ")) as $m | ($more_ctx | split(" ")) as $c
+            | .provider |= with_entries(
+                .key as $k
+                | if (.value.options.baseURL // "") | contains(":" + $port + "/")
+                  then
+                    (if ($ap | index($k)) != null
+                     then reduce range(0; $m | length) as $j (.;
+                            if (($nw | index($m[$j])) != null
+                                and (.value.models[$m[$j]] == null))
+                            then .value.models[$m[$j]] =
+                                   (.value.models[$def]
+                                    | .id = $m[$j] | .name = $m[$j]
+                                    | .limit.context = ($c[$j] | tonumber))
+                            else . end)
+                     else . end)
+                    | reduce range(0; $m | length) as $j (.;
+                        if (.value.models[$m[$j]] != null)
+                        then .value.models[$m[$j]].limit.context = ($c[$j] | tonumber)
+                        else . end)
+                  else . end)' "$cfg" >"$tmp"; then
+        cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
+        for i in "${!add_alias[@]}"; do
+          out_lim="$(jq -r --arg p "${add_prov[$i]}" --arg d "$alias" \
+            '.provider[$p].models[$d].limit.output // empty' "$cfg")"
+          if [[ -n "$out_lim" ]]; then
+            echo "opencode: added ${add_prov[$i]}/${add_alias[$i]} (copy of ${add_prov[$i]}/$alias: limit.output ${out_lim} inherited; edit it if ${add_alias[$i]} needs another)"
+          else
+            echo "opencode: added ${add_prov[$i]}/${add_alias[$i]} (copy of ${add_prov[$i]}/$alias)"
+          fi
+        done
+        for i in "${!lim_alias[@]}"; do
+          providers="$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
+              (.provider // {}) | to_entries[]
+              | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+              | select(.value.models[$m]) | .key' "$cfg")"
           while read -r p; do
-            echo "opencode: $p/${lim_alias[i]} context -> ${lim_ctx[i]}"
-          done <<< "${lim_providers[i]}"
+            if [[ -n "$p" ]]; then
+              echo "opencode: $p/${lim_alias[i]} context -> ${lim_ctx[i]}"
+            fi
+          done <<< "$providers"
         done
       else
         rm -f "$tmp"
@@ -1569,35 +1725,97 @@ EOF
     # limit. All of them must have an entry before anything is written: two of
     # three limits updated would leave one model promising the wrong context. An
     # alias without its own limit is skipped rather than half-synced.
-    local -a extra_alias=() extra_ctx=()
-    local i m2
+    local -a extra_alias=() extra_ctx=() added_alias=()
+    local i m2 have
     for i in "${!SYNC_EXTRA_ALIASES[@]}"; do
       m2="${SYNC_EXTRA_ALIASES[i]}"
       [[ -n "${SYNC_EXTRA_CTXS[i]:-}" ]] || continue
-      if ! jq -e --arg p "$provider" --arg m "$m2" '.provider[$p].models[$m]' "$cfg" >/dev/null; then
-        echo "opencode: no '$provider/$m2' entry in $cfg; add one to sync it." >&2
-        return 0
-      fi
       extra_alias+=("$m2")
       extra_ctx+=("${SYNC_EXTRA_CTXS[i]}")
+      # An extra is created here only when no provider on the port has it yet (a
+      # new router alias), from the default's entry below. One that any provider on
+      # the port already has is never created in this provider: it only gets its
+      # limit where this provider has it. A file jq cannot read is refused outright
+      # like the limit sync: an alias that cannot be looked up cannot be proven
+      # new, and creating it could duplicate one a sibling provider already has.
+      if ! have="$(jq -r --arg m "$m2" --arg port "$PORT" '
+          (.provider // {}) | to_entries[]
+          | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+          | select(.value.models[$m]) | .key' "$cfg")"; then
+        echo "opencode: cannot read $cfg; default model not updated." >&2
+        return 0
+      fi
+      if [[ -z "$have" ]]; then
+        added_alias+=("$m2")
+      fi
     done
+
+    # A new extra is created in every provider on the port that holds the default
+    # alias, not only in $provider: the limit sync - which every later restart
+    # uses - creates it in all of them, and the two syncs must not disagree about
+    # which providers end up with the alias. The target holds the default and
+    # points at this port (both checked above), so the list is never empty when
+    # there is something to create; with nothing to create it is not looked up.
+    local -a def_providers=()
+    local p def_list
+    if (( ${#added_alias[@]} )); then
+      if ! def_list="$(jq -r --arg m "$alias" --arg port "$PORT" '
+          (.provider // {}) | to_entries[]
+          | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
+          | select(.value.models[$m]) | .key' "$cfg")"; then
+        echo "opencode: cannot read $cfg; default model not updated." >&2
+        return 0
+      fi
+      while read -r p; do
+        if [[ -n "$p" ]]; then def_providers+=("$p"); fi
+      done <<< "$def_list"
+    fi
 
     local tmp
     tmp="$(mktemp "$cfg.XXXXXX")"
     if jq --arg p "$provider" --arg m "$alias" --arg ctx "$ctx" \
+          --arg added "${added_alias[*]}" \
+          --arg defs "${def_providers[*]}" \
           --arg more "${extra_alias[*]}" --arg more_ctx "${extra_ctx[*]}" '
           ($more | if . == "" then [] else split(" ") end) as $m2
           | ($more_ctx | if . == "" then [] else split(" ") end) as $c2
+          | ($added | if . == "" then [] else split(" ") end) as $ad
+          | ($defs | if . == "" then [] else split(" ") end) as $df
           | .model = "\($p)/\($m)" | .small_model = "\($p)/\($m)"
           | if $ctx != "" then .provider[$p].models[$m].limit.context = ($ctx | tonumber) else . end
-          | reduce range(0; $m2 | length) as $i
-              (.; .provider[$p].models[$m2[$i]].limit.context = ($c2[$i] | tonumber))
+          | .provider |= with_entries(
+              .key as $k
+              | if ($df | index($k)) != null
+                then reduce range(0; $m2 | length) as $j (.;
+                       if (($ad | index($m2[$j])) != null
+                           and (.value.models[$m2[$j]] == null))
+                       then .value.models[$m2[$j]] =
+                              (.value.models[$m]
+                               | .id = $m2[$j] | .name = $m2[$j]
+                               | .limit.context = ($c2[$j] | tonumber))
+                       else . end)
+                else . end)
+          | reduce range(0; $m2 | length) as $i (.;
+              if .provider[$p].models[$m2[$i]] != null
+              then .provider[$p].models[$m2[$i]].limit.context = ($c2[$i] | tonumber)
+              else . end)
         ' "$cfg" >"$tmp"; then
       cat "$tmp" >"$cfg" && rm -f "$tmp"   # rewrite in place: keeps file mode/owner
       echo "opencode: default model -> $provider/$alias${ctx:+ (ctx $ctx)}"
-      # the other aliases are reported the way the limit-only sync reports its one
+      for i in "${!added_alias[@]}"; do
+        for p in "${def_providers[@]}"; do
+          echo "opencode: added $p/${added_alias[$i]} (copy of $p/$alias)"
+        done
+      done
+      # the other aliases are reported the way the limit-only sync reports its one,
+      # and only where this provider actually has the alias - an entry created
+      # above or one that was already there: one that lives on another provider of
+      # the port is not touched, so it is not reported.
       for i in "${!extra_alias[@]}"; do
-        echo "opencode: $provider/${extra_alias[$i]} context -> ${extra_ctx[$i]}"
+        if jq -e --arg p "$provider" --arg m "${extra_alias[i]}" \
+              '.provider[$p].models[$m]' "$cfg" >/dev/null; then
+          echo "opencode: $provider/${extra_alias[i]} context -> ${extra_ctx[i]}"
+        fi
       done
     else
       rm -f "$tmp"
