@@ -100,9 +100,10 @@ PR #481, which `BASALT_DIR` lacks), `BASALT_DS_PYTHON` (default
 `$BASALT_DIR/.venv/bin/python`; the Python that runs the `BASALT_DS_DIR`
 server; both default builds' `.venv` is a link to `~/dev/basalt-src/.venv`,
 so that checkout must stay),
-`BASALT_ROUTER_DIR` (default `~/dev/basalt-builds/basalt-062`; the Basalt build the
-`router` profile runs — the one whose router serves several models from one
-version 2 config),
+`BASALT_ROUTER_DIR` (default `~/dev/basalt-builds/basalt-qwen4-router`; the Basalt
+build the `router` profile runs — the one whose router serves several models from one
+version 2 config. `~/dev/basalt-builds/basalt-062` (v0.6.2) is the rollback: it runs
+without Qwen4-35B-A3B),
 `ROUTER_DS_GPUS` and `ROUTER_QWEN_GPUS` (router: the cards each entry gets, nvidia-smi
 numbers like `0,1` — the first is the main card — or `all`; default: every card
 nvidia-smi lists for DeepSeek, the first card for Qwen, so nothing machine-tuned is
@@ -111,7 +112,7 @@ at all. `gpu-mode: split` is written for an entry only when its list has two or 
 cards — on Basalt 0.6.2 a split Qwen entry is never parked and has no on-disk
 conversation cache, so every swap back reloads it and its conversations are lost),
 `ROUTER_DS_PARALLEL` and `ROUTER_QWEN_PARALLEL` (router: DeepSeek and Qwen batch slots,
-1-8, default 3 and 2; `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
+1-8, default 4 each; `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
 `ROUTER_QWEN_CTX` (default 262144) are the two contexts, one per model (the two Qwen
 entries share `ROUTER_QWEN_CTX`), so `CTX` does not apply to `router`; `MODEL_CACHE_MIB`
 (MiB of RAM that parks the entry the router switched away from with its
@@ -120,7 +121,15 @@ conversations, `0` turns that off; default: half of the machine's RAM, `MemTotal
 cache, and Basalt does not park a model bigger than the budget: it reloads it, and
 its conversations come back from the disk cache) and `IDLE_SLEEP_S` (default 0 = off;
 Basalt's `idle-sleep`, seconds, written under `engine` where Basalt 0.6 expects it)
-round out the router's settings. `router` reads the
+round out the router's settings. `ROUTER_QWEN4_35B` (default `auto`) adds a fourth entry,
+Qwen4-35B-A3B (alias `qwen4-35b-a3b`), first in the list — the entry loaded at start
+and opencode's default when the sync runs: its batch slots are
+`ROUTER_QWEN4_35B_PARALLEL` (default 4), its context
+`ROUTER_QWEN4_35B_CTX` (default 262144) and `QWEN4_35B_PACK` names its model file. It needs a
+Basalt tree that runs Qwen4-35B-A3B — one whose `bin/basalt` lists `--max-running` — and the
+pack file: `auto` puts the entry in when both are there and leaves it out otherwise
+with one line saying why, `1` is strict and refuses a missing tree or pack before any
+start, `0` is off. `router` reads the
 `CONV_CACHE_*` knobs per model: each entry carries the budget of its own model - the
 deepseek profile's numbers for DeepSeek, the qwen profile's for each Qwen entry - and an
 explicit `CONV_CACHE_*` is written into all three entries, so nothing about the
@@ -156,13 +165,21 @@ uses. So that opencode always shows (and budgets context for) the loaded model,
 to the profile's alias, and that model's context limit to the `-c` in use, every
 time it starts a server. Each profile's `--alias` must have a matching entry
 under the `llamacpp` provider: see `opencode/llamacpp-provider.json`.
-`router` is the one profile with three aliases on one port: it sets the default to
+`router` is the one profile with several aliases on one port: it sets the default to
+the entry the router loads at start - `qwen4-35b-a3b` with the Qwen4-35B-A3B entry in, else
 `qwen3.8-flash-next` (the router runs one model at a time, and any other default would make
-opencode's small_model swap models on every run) and gives every alias the context limit of its model
-(`ROUTER_DS_CTX` for DeepSeek, `ROUTER_QWEN_CTX` for both Qwen aliases), so picking
-the `-vision` alias in opencode asks that router for image input. All three need an
-entry under the provider: if one is missing, nothing is synced and `llm-serve` says
-which alias to add.
+opencode's small_model swap models on every run) - and gives every alias the context limit of its model
+(`ROUTER_DS_CTX` for DeepSeek, `ROUTER_QWEN_CTX` for both Qwen aliases, `ROUTER_QWEN4_35B_CTX`
+for Qwen4-35B-A3B), so picking the `-vision` alias in opencode asks that router for image input.
+The `router` aliases normally need an entry under the provider: only a missing default alias
+stops the sync (nothing is written, and `llm-serve` names it), while an extra alias missing
+from every provider on the port is created in each provider on the port holding the default
+alias, copied from that provider's default-alias entry. The one exception is `router` with the
+Qwen4-35B-A3B entry in and opencode not yet knowing `qwen4-35b-a3b`: the sync creates it (and any
+other missing alias) in every provider on the port that holds `qwen3.8-flash-next`, copied
+from that provider's entry, with the created `qwen4-35b-a3b` given `limit.output` 65536 (it
+thinks long at xhigh) instead of inheriting one. An alias any provider on the port already
+has is never created anywhere.
 Sessions already open keep their model until restarted. `OPENCODE_SYNC=0` turns
 this off. `OPENCODE_SYNC=limit` changes no default model, only the context limits of
 the aliases served on that port - all of them on `router` - and duo and qwen-pair use
