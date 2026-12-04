@@ -20,7 +20,7 @@ SCRIPT = ROOT / "bin" / "llm-serve"
 BASALT_TREE = os.environ.get("BASALT_ROUTER_DIR") or os.path.expanduser("~/dev/basalt-builds/basalt-062")
 # the Basalt build that runs Qwen4 (its engine lists --max-running); the loader test
 # that needs a Qwen4-capable tree skips when this one is missing
-BASALT_QWEN4_TREE = os.environ.get("BASALT_QWEN4_TREE") or os.path.expanduser("~/dev/basalt-builds/basalt-qwen4-router")
+BASALT_QWEN4_35B_TREE = os.environ.get("BASALT_QWEN4_35B_TREE") or os.path.expanduser("~/dev/basalt-builds/basalt-qwen4-router")
 MARKER = "STUB-LLAMA-SERVER-LAUNCHED"
 WAIT_MSG = "Waiting for GPU memory"
 
@@ -1723,6 +1723,16 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         basalt.chmod(0o755)
         return str(router_dir)
 
+    def write_qwen4_pack(self, path=None):
+        # The Qwen4 model file where the router's default QWEN4_35B_PACK looks for
+        # it (under $MODELS): ROUTER_QWEN4_35B=1 refuses its absence, and auto
+        # resolves to 0 without it. path names an explicit QWEN4_35B_PACK target.
+        pack = (Path(path) if path is not None else
+                self.models / "qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt")
+        pack.parent.mkdir(parents=True, exist_ok=True)
+        pack.write_text("pack\n")
+        return str(pack)
+
     def meminfo(self, text):
         # A MemTotal fixture for MODEL_CACHE_MIB's default (kB, like /proc/meminfo).
         # A fresh file per call: one test can hold two of them at a time.
@@ -1826,7 +1836,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         entry = by["deepseek-v4.1-flash"]
         self.assertEqual(entry["gpu"], "0,1")
         self.assertEqual(entry["gpu-mode"], "split")
-        self.assertEqual(entry["parallel"], 3)
+        self.assertEqual(entry["parallel"], 4)
         self.assertNotIn("slot-full-context", entry)
         self.assertEqual(entry["max-context"], 716800)
         self.assertNotIn("kv", entry)
@@ -1835,7 +1845,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             self.assertEqual(entry["gpu"], "0", alias)
             self.assertNotIn("gpu-mode", entry, alias)
             self.assertEqual(entry["kv"], "int8", alias)
-            self.assertEqual(entry["parallel"], 2, alias)
+            self.assertEqual(entry["parallel"], 4, alias)
             self.assertNotIn("slot-full-context", entry, alias)
             self.assertEqual(entry["max-context"], 262144, alias)
             self.assertIs(entry["resident-experts"], True, alias)
@@ -1896,8 +1906,8 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             self.assertEqual(by[alias]["gpu"], "0,1", alias)
             self.assertEqual(by[alias]["gpu-mode"], "split", alias)
             # an explicit multi-card list wins the split mode, but the slots keep
-            # the default 2 unless ROUTER_QWEN_PARALLEL names otherwise
-            self.assertEqual(by[alias]["parallel"], 2, alias)
+            # the default 4 unless ROUTER_QWEN_PARALLEL names otherwise
+            self.assertEqual(by[alias]["parallel"], 4, alias)
             self.assertNotIn("slot-full-context", by[alias], alias)
             self.assertEqual(by[alias]["max-context"], 65536, alias)
         self.assertEqual(by["qwen3.8-flash-next"]["vision"], "off")
@@ -1982,7 +1992,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
             self.assertEqual(by[alias]["parallel"], 6, alias)
             self.assertIs(type(by[alias]["parallel"]), int, alias)
-        self.assertEqual(by["deepseek-v4.1-flash"]["parallel"], 3)
+        self.assertEqual(by["deepseek-v4.1-flash"]["parallel"], 4)
 
     def test_router_slot_key_follows_the_engine(self):
         # The slot key follows the Basalt tree: one whose bin/basalt lists
@@ -1993,10 +2003,10 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                 list_flags=["--gpu", "--kv", "--parallel", "--max-running"]))
         by = {m["alias"]: m for m in cfg["models"]}
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
-            self.assertEqual(by[alias]["max-running"], 2, alias)
+            self.assertEqual(by[alias]["max-running"], 4, alias)
             self.assertIs(type(by[alias]["max-running"]), int, alias)
             self.assertNotIn("parallel", by[alias], alias)
-        self.assertEqual(by["deepseek-v4.1-flash"]["max-running"], 3)
+        self.assertEqual(by["deepseek-v4.1-flash"]["max-running"], 4)
         self.assertNotIn("parallel", by["deepseek-v4.1-flash"])
         # Without --max-running the config is today's, byte for byte: the Qwen
         # entries keep "parallel", no entry gains "max-running", and the whole
@@ -2006,34 +2016,36 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                 list_flags=["--gpu", "--kv", "--parallel"]))
         by = {m["alias"]: m for m in cfg_old["models"]}
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
-            self.assertEqual(by[alias]["parallel"], 2, alias)
+            self.assertEqual(by[alias]["parallel"], 4, alias)
             self.assertNotIn("max-running", by[alias], alias)
-        self.assertEqual(by["deepseek-v4.1-flash"]["parallel"], 3)
+        self.assertEqual(by["deepseek-v4.1-flash"]["parallel"], 4)
         _, _, cfg_default = self.router_dry_run()
         cfg_old["server"].pop("port")   # the only thing two runs differ in
         cfg_default["server"].pop("port")
         self.assertEqual(cfg_old, cfg_default)
 
     def test_router_qwen4_entry(self):
-        # ROUTER_QWEN4=1 adds a fourth entry, last in the list: the Qwen4 keys and
-        # nothing else - no kv, no resident-experts, no parallel - with the Qwen
-        # entry's cards and conversation cache.
+        # ROUTER_QWEN4_35B=1 adds a fourth entry, first in the list - the one loaded
+        # at start: the Qwen4 keys and nothing else - no kv, no resident-experts,
+        # no parallel - with the Qwen entry's cards and conversation cache. The
+        # pack file is there: =1 is strict and refuses a missing one.
+        self.write_qwen4_pack()
         _, _, cfg = self.router_dry_run(
-            ROUTER_QWEN4="1",
+            ROUTER_QWEN4_35B="1",
             BASALT_ROUTER_DIR=self.router_dir(
                 list_flags=["--gpu", "--kv", "--parallel", "--max-running",
                             "--reasoning-effort"]))
         self.assertEqual([m["alias"] for m in cfg["models"]],
-                         ["deepseek-v4.1-flash", "qwen3.8-flash-next",
-                          "qwen3.8-flash-next-vision", "qwen4-35b-a3b"])
-        q4 = cfg["models"][-1]
+                         ["qwen4-35b-a3b", "deepseek-v4.1-flash", "qwen3.8-flash-next",
+                          "qwen3.8-flash-next-vision"])
+        q4 = cfg["models"][0]
         qwen = {m["alias"]: m for m in cfg["models"]}["qwen3.8-flash-next"]
         self.assertEqual(q4["alias"], "qwen4-35b-a3b")
         self.assertTrue(q4["model"].endswith(
             "qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt"), q4["model"])
         self.assertEqual(q4["vision"], "off")
         self.assertEqual(q4["gpu"], qwen["gpu"])
-        self.assertEqual(q4["max-running"], 2)
+        self.assertEqual(q4["max-running"], 4)
         self.assertIs(type(q4["max-running"]), int)
         self.assertEqual(q4["max-context"], 262144)
         self.assertEqual(q4["reasoning-effort"], "xhigh")
@@ -2046,16 +2058,16 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertEqual(set(q4), expected)
 
     def test_router_qwen4_refused_on_an_old_engine(self):
-        # ROUTER_QWEN4=1 needs a tree that runs Qwen4. An engine whose --list-flags
+        # ROUTER_QWEN4_35B=1 needs a tree that runs Qwen4. An engine whose --list-flags
         # has no --max-running is refused before any wait, start or LOG_DIR, and the
         # stub is never launched to serve.
         router_dir = self.router_dir(marker=True,
                                      list_flags=["--gpu", "--kv", "--parallel"])
         out = self.run_serve(free_port(), profile="router", DRY_RUN="1",
-                             BASALT_ROUTER_DIR=router_dir, ROUTER_QWEN4="1",
+                             BASALT_ROUTER_DIR=router_dir, ROUTER_QWEN4_35B="1",
                              ROUTER_DS_GPUS="0,1", ROUTER_QWEN_GPUS="0")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertIn("ROUTER_QWEN4=1 needs a Basalt tree that runs Qwen4", out.stderr)
+        self.assertIn("ROUTER_QWEN4_35B=1 needs a Basalt tree that runs Qwen4-35B-A3B", out.stderr)
         self.assertIn(router_dir, out.stderr)
         self.assertNotIn("basalt-router.json", out.stdout)
         self.assertNotIn(MARKER, out.stdout)
@@ -2064,13 +2076,13 @@ class LlmServeGpuWaitTest(unittest.TestCase):
     def test_router_qwen4_refused_when_only_max_running_foo_listed(self):
         # --max-running is matched as a whole flag, not a substring: a tree whose
         # --list-flags has only --max-running-foo is still an old engine, so
-        # ROUTER_QWEN4=1 is refused before any wait or start.
+        # ROUTER_QWEN4_35B=1 is refused before any wait or start.
         router_dir = self.router_dir(marker=True, list_flags=["--max-running-foo"])
         out = self.run_serve(free_port(), profile="router", DRY_RUN="1",
-                             BASALT_ROUTER_DIR=router_dir, ROUTER_QWEN4="1",
+                             BASALT_ROUTER_DIR=router_dir, ROUTER_QWEN4_35B="1",
                              ROUTER_DS_GPUS="0,1", ROUTER_QWEN_GPUS="0")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertIn("ROUTER_QWEN4=1 needs a Basalt tree that runs Qwen4", out.stderr)
+        self.assertIn("ROUTER_QWEN4_35B=1 needs a Basalt tree that runs Qwen4-35B-A3B", out.stderr)
         self.assertNotIn(MARKER, out.stdout)
         self.assertFalse(self.logs.exists())
 
@@ -2078,14 +2090,15 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         # A "*" in --list-flags is a word, not a glob: the output is split on
         # whitespace only. A tree listing "*" next to --max-running still counts
         # as new, and no worktree filename leaks into the output.
+        self.write_qwen4_pack()
         out, _, cfg = self.router_dry_run(
-            ROUTER_QWEN4="1",
+            ROUTER_QWEN4_35B="1",
             BASALT_ROUTER_DIR=self.router_dir(list_flags=["*", "--max-running"]))
         by = {m["alias"]: m for m in cfg["models"]}
         self.assertIn("qwen4-35b-a3b", by)
-        self.assertEqual(by["qwen3.8-flash-next"]["max-running"], 2)
+        self.assertEqual(by["qwen3.8-flash-next"]["max-running"], 4)
         self.assertNotIn("parallel", by["qwen3.8-flash-next"])
-        self.assertEqual(by["deepseek-v4.1-flash"]["max-running"], 3)
+        self.assertEqual(by["deepseek-v4.1-flash"]["max-running"], 4)
         for name in ("README.md", "LICENSE", "build-llama.sh", "setup-vllm.sh"):
             self.assertNotIn(name, out.stdout + out.stderr)
 
@@ -2099,21 +2112,21 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             [str(SCRIPT), "router"], capture_output=True, text=True, timeout=30,
             cwd=str(self.tmp),
             env=self.serve_env(
-                free_port(), DRY_RUN="1", ROUTER_QWEN4="1",
+                free_port(), DRY_RUN="1", ROUTER_QWEN4_35B="1",
                 BASALT_ROUTER_DIR=self.router_dir(marker=True, list_flags=["*"]),
                 ROUTER_DS_GPUS="0,1", ROUTER_QWEN_GPUS="0",
                 LLM_SERVE_MEMINFO=self.meminfo("MemTotal:       257949696 kB\n")))
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertIn("ROUTER_QWEN4=1 needs a Basalt tree that runs Qwen4", out.stderr)
+        self.assertIn("ROUTER_QWEN4_35B=1 needs a Basalt tree that runs Qwen4-35B-A3B", out.stderr)
         self.assertNotIn(MARKER, out.stdout)
         self.assertFalse(self.logs.exists())
 
     def test_router_qwen4_settings_are_checked(self):
         # The new knobs are checked with the rest, before anything starts, DRY_RUN too.
         bad = {
-            "ROUTER_QWEN4": ("2", "-1", "true", "1.5"),
-            "ROUTER_QWEN4_PARALLEL": ("0", "9", "x", "1.5"),
-            "ROUTER_QWEN4_CTX": ("0", "-1", "x", "262144.5"),
+            "ROUTER_QWEN4_35B": ("2", "-1", "true", "1.5"),
+            "ROUTER_QWEN4_35B_PARALLEL": ("0", "9", "x", "1.5"),
+            "ROUTER_QWEN4_35B_CTX": ("0", "-1", "x", "262144.5"),
         }
         for name, values in bad.items():
             for value in values:
@@ -2127,23 +2140,25 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         self.assertFalse(self.logs.exists())
 
     def test_router_qwen4_pack_overrides_the_path(self):
-        # QWEN4_PACK names the Qwen4 model file; the default is the pack under
-        # $MODELS. An explicit value wins.
+        # QWEN4_35B_PACK names the Qwen4 model file; the default is the pack under
+        # $MODELS. An explicit value wins. =1 is strict about the file being
+        # there, so both packs are materialised first.
+        custom = self.write_qwen4_pack(self.tmp / "elsewhere" / "Qwen4-custom.basalt")
+        default_pack = self.write_qwen4_pack()
         _, _, cfg = self.router_dry_run(
-            ROUTER_QWEN4="1", QWEN4_PACK="/models/elsewhere/Qwen4-custom.basalt",
+            ROUTER_QWEN4_35B="1", QWEN4_35B_PACK=custom,
             BASALT_ROUTER_DIR=self.router_dir(list_flags=["--gpu", "--max-running"]))
-        self.assertEqual(cfg["models"][-1]["model"], "/models/elsewhere/Qwen4-custom.basalt")
+        self.assertEqual(cfg["models"][0]["model"], custom)
         _, _, cfg_default = self.router_dry_run(
-            ROUTER_QWEN4="1",
+            ROUTER_QWEN4_35B="1",
             BASALT_ROUTER_DIR=self.router_dir(list_flags=["--gpu", "--max-running"]))
-        self.assertTrue(cfg_default["models"][-1]["model"].endswith(
-            "Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt"), cfg_default["models"][-1]["model"])
+        self.assertEqual(cfg_default["models"][0]["model"], default_pack)
 
     def test_router_qwen4_absent_without_the_knob(self):
-        # Without ROUTER_QWEN4 the config is today's: three entries, no Qwen4
-        # anywhere, and byte for byte what an explicit ROUTER_QWEN4=0 produces.
+        # Without ROUTER_QWEN4_35B the config is today's: three entries, no Qwen4
+        # anywhere, and byte for byte what an explicit ROUTER_QWEN4_35B=0 produces.
         _, _, cfg_default = self.router_dry_run()
-        _, _, cfg_zero = self.router_dry_run(ROUTER_QWEN4="0")
+        _, _, cfg_zero = self.router_dry_run(ROUTER_QWEN4_35B="0")
         self.assertNotIn("qwen4", json.dumps(cfg_default).lower())
         self.assertEqual([m["alias"] for m in cfg_default["models"]],
                          ["deepseek-v4.1-flash", "qwen3.8-flash-next",
@@ -2151,6 +2166,109 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         cfg_default["server"].pop("port")
         cfg_zero["server"].pop("port")
         self.assertEqual(cfg_default, cfg_zero)
+
+    def test_router_qwen4_auto_includes_the_entry(self):
+        # ROUTER_QWEN4_35B=auto (the default) resolves to 1 when the engine lists
+        # --max-running and the pack file is there: the fourth entry, first in the
+        # list, and the config is byte for byte what ROUTER_QWEN4_35B=1 produces.
+        self.write_qwen4_pack()
+        engine = self.router_dir(
+            list_flags=["--gpu", "--kv", "--parallel", "--max-running"])
+        out, _, cfg_auto = self.router_dry_run(
+            ROUTER_QWEN4_35B="auto", BASALT_ROUTER_DIR=engine)
+        self.assertNotIn("left out", out.stderr)
+        _, _, cfg_one = self.router_dry_run(
+            ROUTER_QWEN4_35B="1", BASALT_ROUTER_DIR=engine)
+        self.assertEqual([m["alias"] for m in cfg_auto["models"]],
+                         ["qwen4-35b-a3b", "deepseek-v4.1-flash", "qwen3.8-flash-next",
+                          "qwen3.8-flash-next-vision"])
+        cfg_auto["server"].pop("port")
+        cfg_one["server"].pop("port")
+        self.assertEqual(cfg_auto, cfg_one)
+
+    def test_router_qwen4_auto_left_out_on_an_old_engine(self):
+        # auto (the default, knob unset) on an engine that lists no
+        # --max-running: one line says why, the entry is left out, and the start
+        # goes on exactly as without it - the config is byte for byte what
+        # ROUTER_QWEN4_35B=0 produces, and =0 says nothing.
+        out, _, cfg_auto = self.router_dry_run()
+        self.assertIn("router: Qwen4-35B-A3B entry left out: the engine lists no --max-running",
+                      out.stderr)
+        self.assertNotIn("qwen4", json.dumps(cfg_auto).lower())
+        out_zero, _, cfg_zero = self.router_dry_run(ROUTER_QWEN4_35B="0")
+        self.assertNotIn("left out", out_zero.stderr)
+        cfg_auto["server"].pop("port")
+        cfg_zero["server"].pop("port")
+        self.assertEqual(cfg_auto, cfg_zero)
+
+    def test_router_qwen4_auto_left_out_without_the_pack(self):
+        # auto with an engine that runs Qwen4 but no pack file: one line names
+        # the path, the entry is left out, and the config is what
+        # ROUTER_QWEN4_35B=0 produces on the same engine.
+        engine = self.router_dir(list_flags=["--gpu", "--max-running"])
+        out, _, cfg_auto = self.router_dry_run(BASALT_ROUTER_DIR=engine)
+        self.assertIn(
+            "router: Qwen4-35B-A3B entry left out: no pack at "
+            f"{self.models}/qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt",
+            out.stderr)
+        out_zero, _, cfg_zero = self.router_dry_run(ROUTER_QWEN4_35B="0",
+                                                    BASALT_ROUTER_DIR=engine)
+        self.assertNotIn("left out", out_zero.stderr)
+        cfg_auto["server"].pop("port")
+        cfg_zero["server"].pop("port")
+        self.assertEqual(cfg_auto, cfg_zero)
+
+    def test_router_refuses_each_renamed_qwen4_var(self):
+        for old, new in [
+            ("ROUTER_QWEN4", "ROUTER_QWEN4_35B"),
+            ("ROUTER_QWEN4_PARALLEL", "ROUTER_QWEN4_35B_PARALLEL"),
+            ("ROUTER_QWEN4_CTX", "ROUTER_QWEN4_35B_CTX"),
+            ("QWEN4_PACK", "QWEN4_35B_PACK"),
+        ]:
+            with self.subTest(old=old):
+                out = self.run_serve(
+                    free_port(), profile="router", DRY_RUN="1",
+                    BASALT_ROUTER_DIR=self.router_dir(marker=True), **{old: "1"})
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn(f"llm-serve: router: {old} was renamed {new}", out.stderr)
+                self.assertNotIn(MARKER, out.stdout)
+
+    def test_router_accepts_the_renamed_qwen4_vars(self):
+        pack = self.write_qwen4_pack()
+        out, _, cfg = self.router_dry_run(
+            ROUTER_QWEN4_35B="1", ROUTER_QWEN4_35B_PARALLEL="6",
+            ROUTER_QWEN4_35B_CTX="131072", QWEN4_35B_PACK=pack,
+            BASALT_ROUTER_DIR=self.router_dir(list_flags=["--gpu", "--max-running"]))
+        self.assertNotIn("was renamed", out.stdout + out.stderr)
+        q4 = cfg["models"][0]
+        self.assertEqual(q4["alias"], "qwen4-35b-a3b")
+        self.assertEqual(q4["model"], pack)
+        self.assertEqual(q4["max-running"], 6)
+        self.assertEqual(q4["max-context"], 131072)
+
+    def test_router_qwen4_strict_refuses_a_missing_pack_before_any_gpu_wait(self):
+        # ROUTER_QWEN4_35B=1 stays strict: a missing pack is also refused, before any
+        # GPU wait, LOG_DIR or start - like every other router setting. The stub
+        # nvidia-smi records every call: a refusal that came later would leave
+        # calls behind and a started server.
+        calls = self.tmp / "nvidia-calls"
+        self.install_nvidia_stub(f'#!/bin/sh\necho "$@" >> "{calls}"\nprintf "0\\n"\n')
+        router_dir = self.router_dir(marker=True, list_flags=["--gpu", "--max-running"])
+        out = subprocess.run(
+            [str(SCRIPT), "-d", "router"], capture_output=True, text=True, timeout=30,
+            env=self.serve_env(free_port(), BASALT_ROUTER_DIR=router_dir,
+                               MODEL_CACHE_MIB="1024", GPU_WAIT_S="3",
+                               ROUTER_DS_GPUS="0", ROUTER_QWEN_GPUS="0",
+                               ROUTER_QWEN4_35B="1"))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn(
+            "ROUTER_QWEN4_35B=1 needs the Qwen4-35B-A3B model file at "
+            f"{self.models}/qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt",
+            out.stderr)
+        self.assertIn("set QWEN4_35B_PACK", out.stderr)
+        self.assertNotIn(MARKER, out.stdout)
+        self.assertFalse(calls.exists(), "nvidia-smi was asked about the GPU")
+        self.assertFalse(self.logs.exists(), "LOG_DIR was created for a refused start")
 
     @unittest.skipUnless(Path(BASALT_TREE, "serve", "config.py").is_file(),
                          f"no Basalt tree with serve/config.py at {BASALT_TREE}")
@@ -2192,7 +2310,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
     def test_router_default_config_loads_in_basalt(self):
         # The loader test above pins the card lists, so Basalt's parser never sees
         # the defaults: DeepSeek split over every card nvidia-smi lists, Qwen on
-        # the first card with 2 slots. Nothing machine-tuned here: the cards come
+        # the first card with 4 slots. Nothing machine-tuned here: the cards come
         # from the two-card stub, the mode and the slots are the defaults; Basalt
         # has to take that file.
         out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB)
@@ -2204,7 +2322,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         for entry in (qwen, qwen_vision):
             self.assertEqual(entry["gpu"], "0", entry["alias"])
             self.assertNotIn("gpu-mode", entry, entry["alias"])
-            self.assertEqual(entry["parallel"], 2, entry["alias"])
+            self.assertEqual(entry["parallel"], 4, entry["alias"])
         path = os.path.join(self.tmp, "basalt-router.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
@@ -2230,7 +2348,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
     def test_router_explicit_split_config_loads_in_basalt(self):
         # The split path stays available on request: an explicit ROUTER_QWEN_GPUS
         # with the stub's two cards writes gpu-mode split into both Qwen entries,
-        # and their slots stay at the default 2; Basalt's parser has to take that
+        # and their slots stay at the default 4; Basalt's parser has to take that
         # file too.
         out, _ = self.router_dry_run_without_cards(self.TWO_CARDS_STUB,
                                                    ROUTER_QWEN_GPUS="0,1")
@@ -2239,8 +2357,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         for entry in cfg["models"]:
             self.assertEqual(entry["gpu"], "0,1", entry["alias"])
             self.assertEqual(entry["gpu-mode"], "split", entry["alias"])
-            self.assertEqual(entry["parallel"], 2 if entry["alias"].startswith("qwen") else 3,
-                             entry["alias"])
+            self.assertEqual(entry["parallel"], 4, entry["alias"])
         path = os.path.join(self.tmp, "basalt-router-split.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
@@ -2258,20 +2375,21 @@ class LlmServeGpuWaitTest(unittest.TestCase):
             self.assertIn("--gpu-mode split", words, alias)
             self.assertIn(f'--parallel {entry["parallel"]}', words, alias)
 
-    @unittest.skipUnless(Path(BASALT_QWEN4_TREE, "serve", "config.py").is_file(),
-                         f"no Basalt tree that runs Qwen4 with serve/config.py at {BASALT_QWEN4_TREE}")
+    @unittest.skipUnless(Path(BASALT_QWEN4_35B_TREE, "serve", "config.py").is_file(),
+                         f"no Basalt tree that runs Qwen4 with serve/config.py at {BASALT_QWEN4_35B_TREE}")
     def test_router_qwen4_config_loads_in_basalt(self):
-        # The tree that runs Qwen4 takes the ROUTER_QWEN4 config with its own loader.
+        # The tree that runs Qwen4 takes the ROUTER_QWEN4_35B config with its own loader.
         # DRY_RUN prints the config, so the file here is the one a real start writes.
         # Each entry is read two ways: load_config_file's words (model.argv, the
         # entry's server-option words, and own_words, its engine budget) and the
         # engine-startup words parse_settings builds for it (model_settings'
         # file_words). This tree takes --max-running for every entry's slots,
-        # DeepSeek included: the file's "max-running" 3 becomes the engine's
-        # --max-running 3 (deepseek41 makes its slots from its KV pool, so it
+        # DeepSeek included: the file's "max-running" 4 becomes the engine's
+        # --max-running 4 (deepseek41 makes its slots from its KV pool, so it
         # takes no --batch).
+        self.write_qwen4_pack()
         _, _, cfg = self.router_dry_run(
-            ROUTER_QWEN4="1",
+            ROUTER_QWEN4_35B="1",
             BASALT_ROUTER_DIR=self.router_dir(
                 list_flags=["--gpu", "--kv", "--parallel", "--max-running",
                             "--reasoning-effort"]))
@@ -2281,26 +2399,26 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         # serve is imported by name and the three loader tests above (first
         # alphabetically) have cached the basalt-062 tree's serve.*, which does not
         # know --max-running: a plain import would take that cache, not this tree.
-        # Evict the package, load from BASALT_QWEN4_TREE, then restore the cache.
+        # Evict the package, load from BASALT_QWEN4_35B_TREE, then restore the cache.
         saved = {name: mod for name, mod in sys.modules.items()
                  if name == "serve" or name.startswith("serve.")}
         for name in saved:
             del sys.modules[name]
-        sys.path.insert(0, BASALT_QWEN4_TREE)
+        sys.path.insert(0, BASALT_QWEN4_35B_TREE)
         try:
             from serve import config as serve_config
             loaded = serve_config.load_config_file(path, serve_config.build_parser())
             engine = serve_config.model_settings(serve_config.build_parser(),
                                                  ["--config", path], refused=None)
         finally:
-            sys.path.remove(BASALT_QWEN4_TREE)
+            sys.path.remove(BASALT_QWEN4_35B_TREE)
             for name in [n for n in sys.modules
                          if n == "serve" or n.startswith("serve.")]:
                 del sys.modules[name]
             sys.modules.update(saved)
         self.assertEqual([m["alias"] for m in cfg["models"]],
-                         ["deepseek-v4.1-flash", "qwen3.8-flash-next",
-                          "qwen3.8-flash-next-vision", "qwen4-35b-a3b"])
+                         ["qwen4-35b-a3b", "deepseek-v4.1-flash", "qwen3.8-flash-next",
+                          "qwen3.8-flash-next-vision"])
         self.assertEqual(len(loaded.models), 4)
         self.assertEqual(len(engine), 4)
         for entry, model, engine_words in zip(cfg["models"], loaded.models, engine):
@@ -2317,17 +2435,17 @@ class LlmServeGpuWaitTest(unittest.TestCase):
                 self.assertNotIn("--batch", file_words, alias)
             else:
                 # DeepSeek follows the engine too: on this tree its slots are the
-                # engine's --max-running 3, and --batch is nowhere in them
-                self.assertEqual(entry["max-running"], 3, alias)
-                self.assertIn("--max-running 3", " ".join(file_words), alias)
+                # engine's --max-running 4, and --batch is nowhere in them
+                self.assertEqual(entry["max-running"], 4, alias)
+                self.assertIn("--max-running 4", " ".join(file_words), alias)
                 self.assertNotIn("--batch", " ".join(file_words), alias)
         # reasoning effort is a model server option, not an engine word: the Qwen4
         # entry's argv carries "--reasoning-effort xhigh", and parse_settings never
         # emits it, so it is asserted on argv rather than on the engine words
-        q4 = loaded.models[-1]
-        self.assertEqual(cfg["models"][-1]["reasoning-effort"], "xhigh")
+        q4 = loaded.models[0]
+        self.assertEqual(cfg["models"][0]["reasoning-effort"], "xhigh")
         self.assertIn("--reasoning-effort xhigh", " ".join(q4.argv))
-        self.assertNotIn("--reasoning-effort", " ".join(engine[-1][2]))
+        self.assertNotIn("--reasoning-effort", " ".join(engine[0][2]))
 
     def test_router_park_budget_is_half_the_ram(self):
         # Half of MemTotal parks the switched-away entry; kB / 1024 / 2, rounded
@@ -2386,7 +2504,7 @@ class LlmServeGpuWaitTest(unittest.TestCase):
         for alias in ("qwen3.8-flash-next", "qwen3.8-flash-next-vision"):
             self.assertEqual(by[alias]["gpu"], "0", alias)
             self.assertNotIn("gpu-mode", by[alias], alias)
-            self.assertEqual(by[alias]["parallel"], 2, alias)
+            self.assertEqual(by[alias]["parallel"], 4, alias)
         # an explicit multi-card list beats the machine: both Qwen entries span
         # the stub's cards with the split mode, and ROUTER_QWEN_PARALLEL=4 reaches
         # them while DeepSeek keeps its own defaults
@@ -2591,11 +2709,11 @@ class LlmServeGpuWaitTest(unittest.TestCase):
 
     def test_router_missing_basalt_with_qwen4_gives_not_found(self):
         # A missing bin/basalt is reported by the not-found message, not by the
-        # "needs a Basalt tree" refusal, even with ROUTER_QWEN4=1 - and it fires
+        # "needs a Basalt tree" refusal, even with ROUTER_QWEN4_35B=1 - and it fires
         # before any GPU wait or start.
         missing = self.tmp / "no-such-basalt-qwen4"
         out = self.run_serve(free_port(), profile="router", DRY_RUN="1",
-                             BASALT_ROUTER_DIR=str(missing), ROUTER_QWEN4="1")
+                             BASALT_ROUTER_DIR=str(missing), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn(f"router: not found: {missing}/bin/basalt (set BASALT_ROUTER_DIR)",
                       out.stderr)
@@ -3132,6 +3250,15 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         return subprocess.run([str(SCRIPT), "-d", "router"], capture_output=True,
                               text=True, timeout=30, env=base)
 
+    def write_qwen4_pack(self):
+        # The Qwen4 model file where the router's default QWEN4_35B_PACK looks for
+        # it (run_router points MODELS at tmp/models): ROUTER_QWEN4_35B=1 is strict
+        # and refuses a missing pack before any start.
+        pack = self.tmp / "models/qwen4-35b-a3b/basalt/Qwen4-35B-A3B-UD-Q8_K_XL-mtp.basalt"
+        pack.parent.mkdir(parents=True, exist_ok=True)
+        pack.write_text("pack\n")
+        return str(pack)
+
     def test_opencode_sync_limit_updates_only_that_port(self):
         out = self.run_deepseek(self.port_b, OPENCODE_SYNC="limit", PARALLEL="2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -3237,18 +3364,20 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 131072)
 
     def test_router_sync_adds_the_qwen4_alias_with_its_context(self):
-        # The real opencode.json's llamacpp provider serves the port but has no
-        # qwen4-35b-a3b entry (that alias lives under a different provider). With
-        # ROUTER_QWEN4=1 the full sync must create llamacpp/qwen4-35b-a3b from the
-        # default alias's entry - a copy carrying the new alias's id, name and
-        # context - and still sync the default and every other alias.
+        # With ROUTER_QWEN4_35B=1 the Qwen4 entry is opencode's default alias, and
+        # opencode may not know it yet: the full sync creates the missing
+        # qwen4-35b-a3b from the provider's qwen3.8-flash-next entry (the
+        # template), gives it its own context and an output limit of 65536, and
+        # makes it opencode's default.
         cfg = json.loads(self.cfg.read_text())
         default = cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next"]
         default["id"] = "qwen3.8-flash-next"
         default["name"] = "Qwen3.8 Flash Next"
         default["options"] = {"top_k": 40}   # a field the created entry must copy
         self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
-        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4=1 is not refused.
+        before = json.loads(self.cfg.read_text())
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
         q4_dir = self.tmp / "basalt-router-qwen4"
         (q4_dir / "bin").mkdir(parents=True)
         basalt = q4_dir / "bin" / "basalt"
@@ -3256,32 +3385,87 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                           '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
                           f"  *) echo {MARKER} ;;\nesac\n")
         basalt.chmod(0o755)
-        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b", out.stdout)
-        self.assertIn("opencode: llamacpp/qwen4-35b-a3b context -> 262144", out.stdout)
+        self.assertIn("opencode: default model -> llamacpp/qwen4-35b-a3b (ctx 262144)",
+                      out.stdout)
+        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b "
+                      "(copy of llamacpp/qwen3.8-flash-next: limit.output 65536 set - "
+                      "it thinks long at xhigh)", out.stdout)
         result = json.loads(self.cfg.read_text())
+        self.assertEqual(result["model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(result["small_model"], "llamacpp/qwen4-35b-a3b")
         models = result["provider"]["llamacpp"]["models"]
         q4 = models["qwen4-35b-a3b"]
         self.assertEqual(q4["id"], "qwen4-35b-a3b")
         self.assertEqual(q4["name"], "qwen4-35b-a3b")
+        self.assertEqual(q4["options"], {"top_k": 40})   # copied from the template
         self.assertEqual(q4["limit"]["context"], 262144)
-        self.assertEqual(q4["options"], {"top_k": 40})   # copied from the default entry
+        self.assertEqual(q4["limit"]["output"], 65536)
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        # the stale entry of an earlier router: not served, so not touched
+        self.assertEqual(models["deepseek-v4.1-flash-vision"]["limit"]["context"], 111)
+        # the provider on the other port: not on this port, so untouched
+        self.assertEqual(result["provider"]["llamacpp2"], before["provider"]["llamacpp2"])
+
+    def test_router_sync_full_default_becomes_qwen4(self):
+        # With ROUTER_QWEN4_35B=1 and the entry already in llamacpp, the full sync
+        # makes qwen4-35b-a3b opencode's default: .model and .small_model follow
+        # it, it carries ROUTER_QWEN4_35B_CTX, and qwen3.8-flash-next joins the
+        # extras with ROUTER_QWEN_CTX instead of being the default.
+        cfg = json.loads(self.cfg.read_text())
+        cfg["provider"]["llamacpp"]["models"]["qwen4-35b-a3b"] = {"limit": {"context": 111}}
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = json.loads(self.cfg.read_text())
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
+        q4_dir = self.tmp / "basalt-router-qwen4-default"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: default model -> llamacpp/qwen4-35b-a3b (ctx 262144)",
+                      out.stdout)
+        self.assertIn("opencode: llamacpp/deepseek-v4.1-flash context -> 716800", out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next context -> 262144", out.stdout)
+        self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 262144",
+                      out.stdout)
+        self.assertNotIn("opencode: added", out.stdout)
+        result = json.loads(self.cfg.read_text())
+        self.assertEqual(result["model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(result["small_model"], "llamacpp/qwen4-35b-a3b")
+        models = result["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["qwen4-35b-a3b"]["limit"]["context"], 262144)
         self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
         self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
         self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
-        self.assertEqual(result["model"], "llamacpp/qwen3.8-flash-next")
+        # the stale entry of an earlier router: not served, so not touched
+        self.assertEqual(models["deepseek-v4.1-flash-vision"]["limit"]["context"], 111)
+        # the providers on the other ports are untouched
+        self.assertEqual(result["provider"]["llamacpp2"], before["provider"]["llamacpp2"])
+        self.assertEqual(result["provider"]["other"], before["provider"]["other"])
 
     def test_router_sync_limit_creates_the_missing_qwen4_alias(self):
-        # OPENCODE_SYNC=limit must create a missing qwen4-35b-a3b too (the real
-        # opencode.json has no such entry under llamacpp), give it its context and
-        # still update every other alias - without touching the default model.
+        # With ROUTER_QWEN4_35B=1 the Qwen4 entry is the default alias of the limit
+        # sync too, and opencode may not know it yet: the sync creates the
+        # missing qwen4-35b-a3b from the provider's qwen3.8-flash-next entry
+        # (the template), restates every limit, and says nothing about the
+        # default model.
         cfg = json.loads(self.cfg.read_text())
         default = cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next"]
         default["id"] = "qwen3.8-flash-next"
         default["name"] = "Qwen3.8 Flash Next"
         default["options"] = {"top_k": 40}
         self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = json.loads(self.cfg.read_text())
         q4_dir = self.tmp / "basalt-router-qwen4-limit"
         (q4_dir / "bin").mkdir(parents=True)
         basalt = q4_dir / "bin" / "basalt"
@@ -3289,24 +3473,29 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                           '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
                           f"  *) echo {MARKER} ;;\nesac\n")
         basalt.chmod(0o755)
+        self.write_qwen4_pack()
         out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
-                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b", out.stdout)
+        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b "
+                      "(copy of llamacpp/qwen3.8-flash-next: limit.output 65536 set - "
+                      "it thinks long at xhigh)", out.stdout)
         self.assertIn("opencode: llamacpp/qwen4-35b-a3b context -> 262144", out.stdout)
         result = json.loads(self.cfg.read_text())
         models = result["provider"]["llamacpp"]["models"]
         q4 = models["qwen4-35b-a3b"]
         self.assertEqual(q4["id"], "qwen4-35b-a3b")
-        self.assertEqual(q4["name"], "qwen4-35b-a3b")
+        self.assertEqual(q4["options"], {"top_k": 40})   # copied from the template
         self.assertEqual(q4["limit"]["context"], 262144)
-        self.assertEqual(q4["options"], {"top_k": 40})   # copied from the default entry
+        self.assertEqual(q4["limit"]["output"], 65536)
         self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
-        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
         self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
-        # a limit-only sync says nothing about the default model, so it stays put
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        # a limit-only sync says nothing about the default model ...
         self.assertEqual(result["model"], "llamacpp/qwen3.8-flash-next")
         self.assertEqual(result["small_model"], "llamacpp/qwen3.8-flash-next")
+        # ... and nothing about the provider on the other port
+        self.assertEqual(result["provider"]["llamacpp2"], before["provider"]["llamacpp2"])
 
     def test_router_sync_limit_updates_every_alias(self):
         # OPENCODE_SYNC=limit is how a restarted router re-states its limits without
@@ -3505,13 +3694,17 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.assertEqual(result["provider"]["qwen4"], before["provider"]["qwen4"])
 
     def test_router_sync_limit_real_shape_with_qwen4(self):
-        # ROUTER_QWEN4=1: qwen4-35b-a3b is new to the port, so it is created in
-        # both providers that hold the default; the vision alias, which llamacpp
-        # already has, is still never created in llamacpp2, and the qwen4
-        # provider on the other port stays byte-identical.
+        # ROUTER_QWEN4_35B=1: qwen4-35b-a3b is the limit sync's default alias, and
+        # no provider on the port knows it yet (the qwen4 provider sits on
+        # another port): the sync creates it in both providers on the port that
+        # hold the template - llamacpp and llamacpp2 - copied from each one's
+        # qwen3.8-flash-next entry, with an output limit of 65536 (it thinks
+        # long at xhigh), restates every limit, and touches no default model.
+        # The qwen4 provider on the other port stays byte-identical.
         self.write_real_shape()
         before = json.loads(self.cfg.read_text())
-        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4=1 is not refused.
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
         q4_dir = self.tmp / "basalt-router-qwen4-real"
         (q4_dir / "bin").mkdir(parents=True)
         basalt = q4_dir / "bin" / "basalt"
@@ -3519,24 +3712,34 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                           '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
                           f"  *) echo {MARKER} ;;\nesac\n")
         basalt.chmod(0o755)
+        self.write_qwen4_pack()
         out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
-                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        for p in ("llamacpp", "llamacpp2"):
+            self.assertIn(f"opencode: added {p}/qwen4-35b-a3b "
+                          f"(copy of {p}/qwen3.8-flash-next: limit.output 65536 set - "
+                          f"it thinks long at xhigh)", out.stdout)
         result = json.loads(self.cfg.read_text())
+        for p in ("llamacpp", "llamacpp2"):
+            q4 = result["provider"][p]["models"]["qwen4-35b-a3b"]
+            self.assertEqual(q4["id"], "qwen4-35b-a3b", p)
+            self.assertEqual(q4["limit"]["context"], 262144, p)
+            self.assertEqual(q4["limit"]["output"], 65536, p)
         models = result["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
         models2 = result["provider"]["llamacpp2"]["models"]
-        self.assertEqual(set(models), {"qwen3.8-flash-next", "qwen3.8-flash-next-vision",
-                                       "deepseek-v4.1-flash", "qwen4-35b-a3b"})
-        self.assertEqual(set(models2), {"qwen3.8-flash-next", "deepseek-v4.1-flash",
-                                        "qwen4-35b-a3b"})
-        self.assertEqual(models["qwen4-35b-a3b"]["limit"]["context"], 262144)
-        self.assertEqual(models2["qwen4-35b-a3b"]["limit"]["context"], 262144)
         self.assertEqual(models2["qwen3.8-flash-next"]["limit"]["context"], 262144)
         self.assertEqual(models2["deepseek-v4.1-flash"]["limit"]["context"], 716800)
-        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b", out.stdout)
-        self.assertIn("opencode: added llamacpp2/qwen4-35b-a3b", out.stdout)
-        self.assertNotIn("added llamacpp2/qwen3.8-flash-next-vision", out.stdout)
-        # the qwen4 provider on the other port is byte-identical
+        # llamacpp2 deliberately carries no vision alias: no provider on the
+        # port is missing it, so none is created
+        self.assertNotIn("qwen3.8-flash-next-vision", models2)
+        # a limit-only sync says nothing about the default model ...
+        self.assertEqual(result["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(result["small_model"], "llamacpp/qwen3.8-flash-next")
+        # ... and nothing about the provider on the other port
         self.assertEqual(result["provider"]["qwen4"], before["provider"]["qwen4"])
 
     def test_router_sync_full_real_shape_adds_nothing(self):
@@ -3583,13 +3786,18 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.assertEqual(result["provider"]["llamacpp"], before["provider"]["llamacpp"])
 
     def test_router_sync_full_real_shape_with_qwen4(self):
-        # ROUTER_QWEN4=1 full sync on the real shape: qwen4-35b-a3b is new to the
-        # port, so it is created in every provider that holds the default - both
-        # llamacpp and llamacpp2 - not only in the sync's own provider, and the
-        # qwen4 provider on the other port stays byte-identical.
+        # ROUTER_QWEN4_35B=1 full sync on the real shape: the Qwen4 entry is
+        # opencode's default alias, and no provider on the port knows it yet
+        # (the qwen4 provider sits on another port): the sync creates
+        # qwen4-35b-a3b in both providers on the port that hold the template,
+        # gives the new entry an output limit of 65536 (it thinks long at
+        # xhigh), and makes it opencode's default. llamacpp2 still carries no
+        # vision alias; the qwen4 provider on the other port stays
+        # byte-identical.
         self.write_real_shape()
         before = json.loads(self.cfg.read_text())
-        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4=1 is not refused.
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
         q4_dir = self.tmp / "basalt-router-qwen4-full"
         (q4_dir / "bin").mkdir(parents=True)
         basalt = q4_dir / "bin" / "basalt"
@@ -3597,29 +3805,192 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                           '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
                           f"  *) echo {MARKER} ;;\nesac\n")
         basalt.chmod(0o755)
-        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: default model -> llamacpp/qwen4-35b-a3b (ctx 262144)",
+                      out.stdout)
+        for p in ("llamacpp", "llamacpp2"):
+            self.assertIn(f"opencode: added {p}/qwen4-35b-a3b "
+                          f"(copy of {p}/qwen3.8-flash-next: limit.output 65536 set - "
+                          f"it thinks long at xhigh)", out.stdout)
         result = json.loads(self.cfg.read_text())
+        self.assertEqual(result["model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(result["small_model"], "llamacpp/qwen4-35b-a3b")
+        for p in ("llamacpp", "llamacpp2"):
+            q4 = result["provider"][p]["models"]["qwen4-35b-a3b"]
+            self.assertEqual(q4["id"], "qwen4-35b-a3b", p)
+            self.assertEqual(q4["limit"]["context"], 262144, p)
+            self.assertEqual(q4["limit"]["output"], 65536, p)
         models = result["provider"]["llamacpp"]["models"]
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+        # llamacpp2 gets the new default only: the full sync restates limits
+        # in the provider it syncs alone
         models2 = result["provider"]["llamacpp2"]["models"]
-        self.assertEqual(set(models), {"qwen3.8-flash-next", "qwen3.8-flash-next-vision",
-                                       "deepseek-v4.1-flash", "qwen4-35b-a3b"})
-        self.assertEqual(set(models2), {"qwen3.8-flash-next", "deepseek-v4.1-flash",
-                                        "qwen4-35b-a3b"})
-        self.assertEqual(models["qwen4-35b-a3b"]["limit"]["context"], 262144)
-        self.assertEqual(models2["qwen4-35b-a3b"]["limit"]["context"], 262144)
-        # nothing else added, and the non-target provider's own limits untouched
         self.assertEqual(models2["qwen3.8-flash-next"]["limit"]["context"], 111)
         self.assertEqual(models2["deepseek-v4.1-flash"]["limit"]["context"], 222)
-        self.assertEqual(result["model"], "llamacpp/qwen3.8-flash-next")
-        self.assertIn("opencode: added llamacpp/qwen4-35b-a3b", out.stdout)
-        self.assertIn("opencode: added llamacpp2/qwen4-35b-a3b", out.stdout)
+        self.assertNotIn("qwen3.8-flash-next-vision", models2)
+        # the provider on the other port is untouched
         self.assertEqual(result["provider"]["qwen4"], before["provider"]["qwen4"])
+
+    def test_router_sync_full_real_shape_qwen4_present_creates_nothing(self):
+        # An alias one provider on the port already has is never created
+        # anywhere else: llamacpp2 gets no copy just because llamacpp has
+        # qwen4-35b-a3b. Both syncs only restate limits, and the full sync
+        # points the default model at the entry that exists.
+        self.write_real_shape()
+        cfg = json.loads(self.cfg.read_text())
+        cfg["provider"]["llamacpp"]["models"]["qwen4-35b-a3b"] = {"limit": {"context": 111}}
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = json.loads(self.cfg.read_text())
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
+        q4_dir = self.tmp / "basalt-router-qwen4-present"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("opencode: added", out.stdout)
+        result = json.loads(self.cfg.read_text())
+        self.assertEqual(result["model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(result["small_model"], "llamacpp/qwen4-35b-a3b")
+        models = result["provider"]["llamacpp"]["models"]
+        # the entry that exists only moves its context: no output limit is set
+        self.assertEqual(models["qwen4-35b-a3b"]["limit"]["context"], 262144)
+        self.assertNotIn("output", models["qwen4-35b-a3b"]["limit"])
+        # llamacpp2 gets no copy: one provider on the port already has it
+        self.assertNotIn("qwen4-35b-a3b", result["provider"]["llamacpp2"]["models"])
+        out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("opencode: added", out.stdout)
+        result = json.loads(self.cfg.read_text())
+        self.assertNotIn("qwen4-35b-a3b", result["provider"]["llamacpp2"]["models"])
+        # the provider on the other port is untouched
+        self.assertEqual(result["provider"]["qwen4"], before["provider"]["qwen4"])
+
+    def test_router_sync_real_shape_qwen4_off_syncs_as_today(self):
+        # ROUTER_QWEN4_35B=0 is off even on an engine that runs Qwen4: the sync is
+        # exactly what it was before the Qwen4 entry - qwen3.8-flash-next stays
+        # the default, nothing is created, and there is no "left out" line
+        # either (=0 is silent, unlike auto).
+        self.write_real_shape()
+        before = json.loads(self.cfg.read_text())
+        # An engine that runs Qwen4 (--max-running) and the pack file: =0 still
+        # refuses to add the entry, silently.
+        q4_dir = self.tmp / "basalt-router-qwen4-off"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="0")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("opencode: added", out.stdout)
+        self.assertNotIn("left out", out.stdout + out.stderr)
+        result = json.loads(self.cfg.read_text())
+        self.assertEqual(result["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(result["small_model"], "llamacpp/qwen3.8-flash-next")
+        models = result["provider"]["llamacpp"]["models"]
+        self.assertNotIn("qwen4-35b-a3b", models)
+        self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
+        self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
+        self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 716800)
+        # the other providers are untouched
+        self.assertEqual(result["provider"]["llamacpp2"], before["provider"]["llamacpp2"])
+        self.assertEqual(result["provider"]["qwen4"], before["provider"]["qwen4"])
+
+    def test_router_sync_limit_qwen4_without_template_writes_nothing(self):
+        # The template is missing from every provider on the port: a real
+        # error. The limit sync names it and writes nothing.
+        self.write_real_shape()
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next"]
+        del cfg["provider"]["llamacpp2"]["models"]["qwen3.8-flash-next"]
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = self.cfg.read_bytes()
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
+        q4_dir = self.tmp / "basalt-router-qwen4-notpl-limit"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"opencode: no provider on port {self.port_a} has the template "
+                      f"'qwen3.8-flash-next'; context limit not updated.", out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_full_qwen4_without_template_writes_nothing(self):
+        # The same shape, full sync: the default cannot be created without a
+        # template on the port - a real error on stderr, nothing written.
+        self.write_real_shape()
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next"]
+        del cfg["provider"]["llamacpp2"]["models"]["qwen3.8-flash-next"]
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = self.cfg.read_bytes()
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
+        q4_dir = self.tmp / "basalt-router-qwen4-notpl-full"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"opencode: no provider on port {self.port_a} has the template "
+                      f"'qwen3.8-flash-next'; default model not updated.", out.stderr)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_full_qwen4_target_without_template_writes_nothing(self):
+        # The sync target lacks the template while a sibling provider on the
+        # port has it: the default cannot be created in the target, so the sync
+        # writes nothing and says what is missing there.
+        self.write_real_shape()
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["qwen3.8-flash-next"]
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        before = self.cfg.read_bytes()
+        # An engine that runs Qwen4 (--max-running), so ROUTER_QWEN4_35B=1 is not
+        # refused, and the pack file =1 insists on.
+        q4_dir = self.tmp / "basalt-router-qwen4-notpl-target"
+        (q4_dir / "bin").mkdir(parents=True)
+        basalt = q4_dir / "bin" / "basalt"
+        basalt.write_text('#!/bin/sh\ncase "$1" in\n'
+                          '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
+                          f"  *) echo {MARKER} ;;\nesac\n")
+        basalt.chmod(0o755)
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: no 'qwen3.8-flash-next' entry in llamacpp to copy "
+                      "from; default model not updated.", out.stderr)
+        self.assertEqual(self.cfg.read_bytes(), before)
 
     def test_router_sync_full_then_limit_equals_limit_alone(self):
         # The two syncs must not disagree about which providers get a new alias:
         # a full sync followed by the limit sync every restart uses has to end at
-        # the same file as the limit sync alone.
+        # the same entries as the limit sync alone. Only opencode's default model
+        # may differ - the full sync points it at the Qwen4 entry, the limit sync
+        # never touches the default model.
         self.write_real_shape()
         q4_dir = self.tmp / "basalt-router-qwen4-both"
         (q4_dir / "bin").mkdir(parents=True)
@@ -3628,22 +3999,27 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
                           '  --list-flags) printf "%s\\n" --gpu --parallel --max-running ;;\n'
                           f"  *) echo {MARKER} ;;\nesac\n")
         basalt.chmod(0o755)
-        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+        self.write_qwen4_pack()
+        out = self.run_router(self.port_a, BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
-                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         after_both = json.loads(self.cfg.read_text())
         self.write_real_shape()
         out = self.run_router(self.port_a, OPENCODE_SYNC="limit",
-                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4="1")
+                              BASALT_ROUTER_DIR=str(q4_dir), ROUTER_QWEN4_35B="1")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         limit_alone = json.loads(self.cfg.read_text())
         self.assertEqual(set(after_both["provider"]), set(limit_alone["provider"]))
         for p, prov in limit_alone["provider"].items():
             self.assertEqual(set(after_both["provider"][p]["models"]),
                              set(prov["models"]), p)
-        self.assertEqual(after_both, limit_alone)
+            self.assertEqual(after_both["provider"][p], prov, p)
+        self.assertEqual(after_both["model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(after_both["small_model"], "llamacpp/qwen4-35b-a3b")
+        self.assertEqual(limit_alone["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(limit_alone["small_model"], "llamacpp/qwen3.8-flash-next")
 
     def test_router_sync_off_skips(self):
         before = self.cfg.read_bytes()
