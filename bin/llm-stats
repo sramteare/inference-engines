@@ -175,16 +175,24 @@ def metrics():
 def server_info():
     """(model, ctx) from /v1/models, falling back to /props."""
     model, ctx = "?", None
+    data = []
     try:
-        d = (get("/v1/models").get("data") or [{}])[0]
+        raw = get("/v1/models").get("data") or []
+        data = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+        d = data[0] if data else {}
         model = d.get("id") or model
         ctx = (d.get("meta") or {}).get("n_ctx") or d.get("context_length")
     except Exception:
         pass
     try:
         props = get("/props")
-        if model == "?":
-            model = props.get("model_alias") or props.get("model_path", "?").rsplit("/", 1)[-1]
+        alias = props.get("model_alias")
+        active = next((x for x in data if x.get("id") == alias), None) if alias and len(data) > 1 else None
+        if active:
+            model = alias
+            ctx = (active.get("meta") or {}).get("n_ctx") or active.get("context_length")
+        elif model == "?":
+            model = alias or props.get("model_path", "?").rsplit("/", 1)[-1]
         ctx = ctx or (props.get("default_generation_settings") or {}).get("n_ctx")
     except Exception:
         pass

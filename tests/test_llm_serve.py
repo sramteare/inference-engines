@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2463,6 +2464,52 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertIn(f"== port {port} | engine Basalt | profile router | model -", out.stdout)
         self.assertNotIn("profile qwen", out.stdout)
 
+    def test_status_names_the_routers_active_model(self):
+        # A router lists all three of its models with DeepSeek first and names the
+        # loaded one only through /props model_alias: the "== port" line must take
+        # the model from /props, not from data[0].
+        class RouterHttpHandler(BaseHTTPRequestHandler):
+            ROUTER_MODELS = {"data": [
+                {"id": "deepseek-v4.1-flash", "status": {"value": "unloaded"}, "meta": {"n_ctx": 716800}},
+                {"id": "qwen3.8-flash-next", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}},
+                {"id": "qwen3.8-flash-next-vision", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}},
+            ]}
+            ROUTER_PROPS = {"model_alias": "qwen3.8-flash-next"}
+
+            def do_GET(self):
+                body = {"/v1/models": self.ROUTER_MODELS, "/props": self.ROUTER_PROPS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), RouterHttpHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-router.json"))
+        self.stub_ss((port, pid))
+        out = subprocess.run(
+            [str(self.bin / "llm-serve"), "--status", "--port", str(port)],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                 "HOME": str(self.tmp / "home"),
+                 "LOG_DIR": str(self.logs)})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"== port {port} | engine Basalt | profile router | model qwen3.8-flash-next",
+                      out.stdout)
+        self.assertNotIn("model deepseek", out.stdout)
+
     def run_stop(self, *args):
         # --stop the way run_ports runs --ports: the same env, so the same stub
         # `ss` (only the pairs stub_ss wrote) first on PATH. A stub `pgrep` that
@@ -2709,15 +2756,15 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
 
     # The router serves three aliases from one server (DeepSeek with its image
     # encoder, Qwen with and without it): the default sync must give opencode
-    # DeepSeek as the default model and one context limit per alias.
+    # text-only Qwen as the default model and one context limit per alias.
 
     def test_router_sync_sets_every_limit(self):
         out = self.run_router(self.port_a)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("Profile: router", out.stdout)
-        self.assertIn("opencode: default model -> llamacpp/deepseek-v4.1-flash (ctx 716800)",
+        self.assertIn("opencode: default model -> llamacpp/qwen3.8-flash-next (ctx 262144)",
                       out.stdout)
-        self.assertIn("opencode: llamacpp/qwen3.8-flash-next context -> 262144", out.stdout)
+        self.assertIn("opencode: llamacpp/deepseek-v4.1-flash context -> 716800", out.stdout)
         self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 262144",
                       out.stdout)
         self.assertNotIn("deepseek-v4.1-flash-vision", out.stdout)
@@ -2728,20 +2775,36 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         self.assertEqual(models["deepseek-v4.1-flash-vision"]["limit"]["context"], 111)
         self.assertEqual(models["qwen3.8-flash-next"]["limit"]["context"], 262144)
         self.assertEqual(models["qwen3.8-flash-next-vision"]["limit"]["context"], 262144)
-        self.assertEqual(cfg["model"], "llamacpp/deepseek-v4.1-flash")
-        self.assertEqual(cfg["small_model"], "llamacpp/deepseek-v4.1-flash")
+        self.assertEqual(cfg["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(cfg["small_model"], "llamacpp/qwen3.8-flash-next")
         # the other providers, on other ports, are left alone
         self.assertEqual(cfg["provider"]["llamacpp2"]["models"]["deepseek-v4.1-flash"]["limit"]["context"], 222)
         self.assertEqual(cfg["provider"]["other"]["models"], [])
+
+    def test_router_sync_moves_a_deepseek_default_to_qwen(self):
+        # A config left by the old router default: a router start must move
+        # model and small_model to the text-only Qwen opencode runs on, so the
+        # title requests (small_model) do not swap the router's model.
+        cfg = json.loads(self.cfg.read_text())
+        cfg["model"] = "llamacpp/deepseek-v4.1-flash"
+        cfg["small_model"] = "llamacpp/deepseek-v4.1-flash"
+        self.cfg.write_text(json.dumps(cfg, indent=2) + "\n")
+        out = self.run_router(self.port_a)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: default model -> llamacpp/qwen3.8-flash-next (ctx 262144)",
+                      out.stdout)
+        cfg = json.loads(self.cfg.read_text())
+        self.assertEqual(cfg["model"], "llamacpp/qwen3.8-flash-next")
+        self.assertEqual(cfg["small_model"], "llamacpp/qwen3.8-flash-next")
 
     def test_router_sync_uses_the_ctx_overrides(self):
         # The limits come from the same knobs the config is written from, and the
         # two Qwen variants budget the same context.
         out = self.run_router(self.port_a, ROUTER_DS_CTX="400000", ROUTER_QWEN_CTX="131072")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn("opencode: default model -> llamacpp/deepseek-v4.1-flash (ctx 400000)",
+        self.assertIn("opencode: default model -> llamacpp/qwen3.8-flash-next (ctx 131072)",
                       out.stdout)
-        self.assertIn("opencode: llamacpp/qwen3.8-flash-next-vision context -> 131072",
+        self.assertIn("opencode: llamacpp/deepseek-v4.1-flash context -> 400000",
                       out.stdout)
         models = json.loads(self.cfg.read_text())["provider"]["llamacpp"]["models"]
         self.assertEqual(models["deepseek-v4.1-flash"]["limit"]["context"], 400000)
@@ -2808,8 +2871,8 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
 
     def test_router_sync_missing_alias_untouched(self):
         # Every alias must have an entry before anything is written. llamacpp2
-        # (port_b) knows only deepseek-v4.1-flash, so the first alias after the
-        # default has no entry; OPENCODE_PROVIDER names the provider being synced.
+        # (port_b) knows only deepseek-v4.1-flash, so now the default alias
+        # itself has no entry; OPENCODE_PROVIDER names the provider being synced.
         before = self.cfg.read_bytes()
         out = self.run_router(self.port_b, OPENCODE_PROVIDER="llamacpp2")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -2828,6 +2891,20 @@ class LlmServeOpencodeSyncTest(unittest.TestCase):
         out = self.run_router(self.port_a)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("opencode: no 'llamacpp/qwen3.8-flash-next-vision' entry in", out.stderr)
+        self.assertNotIn("default model ->", out.stdout)
+        self.assertEqual(self.cfg.read_bytes(), before)
+
+    def test_router_sync_first_extra_alias_missing_untouched(self):
+        # The extras loop is guarded as a whole too: dropping only the FIRST extra
+        # alias must trip that loop (not the default-alias check before it) and
+        # still leave the config byte-identical.
+        cfg = json.loads(self.cfg.read_text())
+        del cfg["provider"]["llamacpp"]["models"]["deepseek-v4.1-flash"]
+        self.cfg.write_text(json.dumps(cfg))
+        before = self.cfg.read_bytes()
+        out = self.run_router(self.port_a)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("opencode: no 'llamacpp/deepseek-v4.1-flash' entry in", out.stderr)
         self.assertNotIn("default model ->", out.stdout)
         self.assertEqual(self.cfg.read_bytes(), before)
 

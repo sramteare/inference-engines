@@ -1152,6 +1152,115 @@ class LlmStatsHeaderTest(unittest.TestCase):
             self.assertNotIn("Maya lists", out.stdout)
 
 
+ROUTER_MODELS = {"data": [
+    {"id": "deepseek-v4.1-flash", "status": {"value": "unloaded"}, "meta": {"n_ctx": 716800}},
+    {"id": "qwen3.8-flash-next", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}},
+    {"id": "qwen3.8-flash-next-vision", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}},
+]}
+ROUTER_CTX = {"deepseek-v4.1-flash": 716800, "qwen3.8-flash-next": 262144,
+              "qwen3.8-flash-next-vision": 262144}
+
+
+class RouterServer(HTTPServer):
+    model_alias = "qwen3.8-flash-next"
+
+
+class RouterHandler(StubHandler):
+    # a Basalt router: several models on one port, the active one named only by /props model_alias
+    def do_GET(self):
+        alias = self.server.model_alias
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": ROUTER_MODELS,
+            "/props": {"model_alias": alias, "model_path": f"/models/{alias}.gguf",
+                       "default_generation_settings": {"n_ctx": ROUTER_CTX[alias]}},
+            "/metrics": {"engine": BASALT_ENGINE, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": [],
+        })
+
+
+class SingleModelPropsHandler(StubHandler):
+    # one model on the port and a /props naming another alias: data[0] must still win
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 8192}}]},
+            "/props": {"model_alias": "other-model",
+                       "default_generation_settings": {"n_ctx": 4096}},
+            "/metrics": {"engine": BASALT_ENGINE, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": [],
+        })
+
+
+class LlmStatsRouterHeaderTest(unittest.TestCase):
+    """The header must name the router's ACTIVE model, which /v1/models cannot tell (a RAM-parked model
+    also reports "loaded"): /props model_alias picks the entry out of the list."""
+
+    def header(self, handler, alias=None):
+        if alias is None:
+            server = serve(handler)
+        else:
+            server = handler(("127.0.0.1", 0), RouterHandler)
+            server.model_alias = alias
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.splitlines()[0], out.stdout
+
+    def test_router_header_names_the_active_model(self):
+        head, out = self.header(RouterServer, "qwen3.8-flash-next")
+        self.assertEqual(head.split("   ")[1:], ["model: qwen3.8-flash-next", "ctx: 262144"])
+        self.assertNotIn("deepseek", out)
+
+    def test_router_header_after_a_swap(self):
+        head, out = self.header(RouterServer, "deepseek-v4.1-flash")
+        self.assertEqual(head.split("   ")[1:], ["model: deepseek-v4.1-flash", "ctx: 716800"])
+        self.assertNotIn("qwen", out)
+
+    def test_router_header_names_the_third_entry(self):
+        # the alias is data[2]: a header still naming data[0] (DeepSeek) means the alias was ignored
+        head, out = self.header(RouterServer, "qwen3.8-flash-next-vision")
+        self.assertEqual(head.split("   ")[1:], ["model: qwen3.8-flash-next-vision", "ctx: 262144"])
+        self.assertNotIn("deepseek", out)
+
+    def test_one_model_data_zero_wins_over_another_alias(self):
+        head, out = self.header(SingleModelPropsHandler)
+        self.assertEqual(head.split("   ")[1:], ["model: basalt-test", "ctx: 8192"])
+        self.assertNotIn("other-model", out)
+
+
+class LlmStatsRouterPropsFallbackTest(unittest.TestCase):
+    """Odd /v1/models bodies must not skip the /props fallback: a non-dict entry or a dict "data" used to
+    raise inside server_info() and take the whole /props block with it, leaving the header at "?"."""
+
+    def server_info(self, models, props):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("llm_stats_props_fallback", str(SCRIPT))
+        mod = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("llm_stats_props_fallback", loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        bodies = {"/v1/models": models, "/props": props}
+        mod.get = lambda path, **kw: bodies[path]
+        return mod.server_info()
+
+    def test_non_dict_entry_keeps_a_usable_model_and_ctx(self):
+        models = {"data": ["x", {"id": "q", "meta": {"n_ctx": 5}}]}
+        props = {"model_alias": "q", "default_generation_settings": {"n_ctx": 7}}
+        self.assertEqual(self.server_info(models, props), ("q", 5))   # the dict entry names it, /props backs it up
+
+    def test_dict_data_keeps_a_usable_model_and_ctx(self):
+        models = {"data": {"a": 1}}
+        props = {"model_alias": "q", "default_generation_settings": {"n_ctx": 7}}
+        self.assertEqual(self.server_info(models, props), ("q", 7))   # no usable list: model and ctx from /props
+
+
 class LlmStatsBasaltLiveTest(unittest.TestCase):
     """Basalt's live block: a Live line and "now" rates while its first request still runs (totals still 0).
     Field shapes follow Basalt's serve/service.py: phase "reading the prompt" while reading, a slot's `reused`
