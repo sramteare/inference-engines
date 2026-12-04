@@ -297,14 +297,16 @@ Environment overrides:
                      fallback card, when nvidia-smi cannot answer and the variable is unset)
   ROUTER_QWEN_GPUS=LIST
                      router: the cards for both Qwen entries, same form, gpu-mode split
-                     included when the list has two or more cards (default: every card
+                     included when the list has two or more cards (default: the first card
                      nvidia-smi lists); a VISION card number must be a card of the entry it decodes
-                     pictures for, so it must be in both lists
+                     pictures for, so it must be in both lists. On Basalt 0.6.2 a split
+                     Qwen entry is never parked and has no on-disk conversation cache,
+                     so every swap back reloads it and its conversations are lost
   ROUTER_DS_PARALLEL=N
                      router: DeepSeek batch slots, 1-8 (default 3); PARALLEL is not read by
                      this profile
   ROUTER_QWEN_PARALLEL=N
-                     router: the batch slots of both Qwen entries, 1-8 (default 4)
+                     router: the batch slots of both Qwen entries, 1-8 (default 2)
   ROUTER_DS_CTX=N    router: DeepSeek max-context, and the context limit opencode is given for its
                      entry (default: 716800)
   ROUTER_QWEN_CTX=N  router: Qwen max-context, and the context limit opencode is given for both
@@ -848,7 +850,7 @@ EOF
       return 1
     fi
     ROUTER_DS_PARALLEL="${ROUTER_DS_PARALLEL:-3}"
-    ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-4}"
+    ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-2}"
     ROUTER_DS_CTX="${ROUTER_DS_CTX:-716800}"
     ROUTER_QWEN_CTX="${ROUTER_QWEN_CTX:-262144}"
     IDLE_SLEEP_S="${IDLE_SLEEP_S:-0}"
@@ -1322,9 +1324,9 @@ EOF
       # under the -vision alias. A request picks the entry with its "model" field.
       # One entry is loaded at a time and model-cache-mib parks the one it switched
       # away from in host RAM together with its conversations, so a switch is a
-      # swap, not a reload. The first entry is the one loaded at start, and by
-      # default every entry gets every card nvidia-smi lists. The two Qwen entries
-      # read one pack file, so
+      # swap, not a reload. The first entry is the one loaded at start; by default
+      # DeepSeek spans every card nvidia-smi lists and Qwen stays on the first
+      # one. The two Qwen entries read one pack file, so
       # the vision entry gets its own conversation-cache-dir: Basalt refuses two
       # entries sharing one cache directory at start. It also refuses one pack file
       # under two entries, because every entry is served under its alias *and*
@@ -1340,8 +1342,10 @@ EOF
         return 1
       fi
       # Which cards each entry gets is a machine question, so the default comes from
-      # the machine: every entry spans every card it can see. An explicit value won
-      # and was already checked with the other router settings, before the GPU wait.
+      # the machine: DeepSeek spans every card it can see, Qwen stays on the first
+      # one, because Basalt 0.6.2 never parks a split Qwen entry and keeps no
+      # on-disk conversation cache for it. An explicit value won and was already
+      # checked with the other router settings, before the GPU wait.
       if [[ -z "$ds_gpus_set" || -z "$qw_gpus_set" ]]; then
         local card_list=""
         if ! card_list="$(nvsmi --query-gpu=index --format=csv,noheader 2>/dev/null \
@@ -1349,7 +1353,7 @@ EOF
           card_list=""
         fi
         [[ -n "$ds_gpus_set" ]] || ROUTER_DS_GPUS="$card_list"
-        [[ -n "$qw_gpus_set" ]] || ROUTER_QWEN_GPUS="$card_list"
+        [[ -n "$qw_gpus_set" ]] || ROUTER_QWEN_GPUS="${card_list%%,*}"
       fi
       # No silent fallback card: when nvidia-smi cannot answer, the caller says.
       local gpus_missing=""
