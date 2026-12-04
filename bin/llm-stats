@@ -37,7 +37,7 @@ AUTO = True                    # only auto mode may re-detect the engine after s
 LAST_DETECT = 0.0              # monotonic time of the last detect() in auto mode
 GPU_OPTION = "auto"            # --gpus: "auto", "all" or a list of card indices
 GPU_CACHE, GPU_CACHE_AT = None, None   # auto mode: last server_gpus() result (None = every card) and its time
-GPU_FLAGS, GPU_FLAGS_AT = None, None   # basalt: last server_gpu_flags() result (gpu-mode, --gpu list) and its time
+GPU_FLAGS, GPU_FLAGS_AT, GPU_FLAGS_MODEL = None, None, None   # basalt: last server_gpu_flags() result (gpu-mode, --gpu list), its time and the model shown when it was taken
 HOST, PORT = "localhost", 8000  # parsed --host/--port: the auto-mode host check and the ss port
 PORTS = []                     # one state dict per --port target: configure() fills them, frame() renders each
 ONCE = False                   # --once: one frame, no live view (llm-serve --status uses it)
@@ -48,14 +48,14 @@ INITIAL = []                   # the ports given at start: the fallback when llm
 LAST_DISCOVER = None           # monotonic time of the last --ports run (None = run on the first frame)
 PIDS = {}                      # port -> pid last seen on it: another pid on a port = another server
 STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
-              "GPU_FLAGS", "GPU_FLAGS_AT", "TOT")
+              "GPU_FLAGS", "GPU_FLAGS_AT", "GPU_FLAGS_MODEL", "TOT")
 
 
 def new_target(port, engine, auto):
     """One target's per-port state: the globals render() works on, kept aside while another target renders."""
     return {"BASE": f"http://{HOST}:{port}", "PORT": port, "ENGINE": engine, "AUTO": auto,
             "LAST_DETECT": 0.0, "PREV": {}, "GPU_CACHE": None, "GPU_CACHE_AT": None,
-            "GPU_FLAGS": None, "GPU_FLAGS_AT": None,
+            "GPU_FLAGS": None, "GPU_FLAGS_AT": None, "GPU_FLAGS_MODEL": None,
             "TOT": {"gen_tok": 0, "gen_s": 0.0, "pre_tok": 0, "pre_s": 0.0,
                     "gen_show": 0.0, "pre_show": 0.0, "t0": None, "done": set(), "base": {},
                     "gen_iv": [], "pre_iv": [], "gen_s_done": 0.0, "pre_s_done": 0.0,
@@ -302,9 +302,23 @@ def server_gpus(port):
         return None
 
 
+def _argv_flag(argv, flag):
+    """The value of the --flag or --flag=VALUE token of one cmdline, None when it carries neither."""
+    for i, tok in enumerate(argv):
+        if tok == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
 def server_gpu_flags(port):
     """(gpu-mode, --gpu list) as strings, read from the --gpu-mode and --gpu tokens of the server
     processes' own cmdlines under LLM_STATS_PROC; (None, None) when nothing is found or on any error.
+    A Basalt router runs one engine process per model: when several processes carry a --model, both
+    flags come only from the process whose --model equals the /props model_path, the active model, so
+    the mode of one engine is never paired with the cards of another. When /props fails (mid-swap it
+    can answer 503) or no process matches, (None, None): no mode shown rather than a wrong one.
     Never calls nvidia-smi."""
     try:
         out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"],
@@ -313,24 +327,29 @@ def server_gpu_flags(port):
         if not m:
             return None, None
         proc_root = os.environ.get("LLM_STATS_PROC", "/proc")
-        mode = gpus = None
+        argvs = []
         for pid in sorted(_server_pids(proc_root, int(m.group(1)))):
             try:
                 with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as f:
-                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+                    argvs.append([a.decode(errors="replace") for a in f.read().split(b"\0") if a])
             except OSError:
                 continue
-            for i, tok in enumerate(argv):
-                if mode is None:
-                    if tok == "--gpu-mode" and i + 1 < len(argv):
-                        mode = argv[i + 1]
-                    elif tok.startswith("--gpu-mode="):
-                        mode = tok.split("=", 1)[1]
-                if gpus is None:
-                    if tok == "--gpu" and i + 1 < len(argv):
-                        gpus = argv[i + 1]
-                    elif tok.startswith("--gpu="):
-                        gpus = tok.split("=", 1)[1]
+        engines = [a for a in argvs if _argv_flag(a, "--model") is not None]
+        if len(engines) > 1:
+            try:
+                model_path = get("/props").get("model_path")
+            except Exception:
+                model_path = None
+            active = next((a for a in engines if _argv_flag(a, "--model") == model_path), None)
+            if active is None:
+                return None, None   # mid-swap or a path mismatch: no mode shown rather than a wrong pair
+            return _argv_flag(active, "--gpu-mode"), _argv_flag(active, "--gpu")
+        mode = gpus = None
+        for argv in argvs:
+            if mode is None:
+                mode = _argv_flag(argv, "--gpu-mode")
+            if gpus is None:
+                gpus = _argv_flag(argv, "--gpu")
         return mode, gpus
     except Exception:
         return None, None
@@ -352,15 +371,17 @@ def gpu_indices():
     return GPU_CACHE
 
 
-def gpu_flags():
+def gpu_flags(model=None):
     """The basalt server on PORT: (gpu-mode, --gpu list), (None, None) on a remote host or when it
-    cannot tell; like gpu_indices the cached result refreshes at most every 5 s."""
-    global GPU_FLAGS, GPU_FLAGS_AT
+    cannot tell; like gpu_indices the cached result refreshes at most every 5 s, and right away when
+    the model shown on the header changed: a router swap must not leave the old engine's flags up."""
+    global GPU_FLAGS, GPU_FLAGS_AT, GPU_FLAGS_MODEL
     if HOST not in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
         return None, None
-    if GPU_FLAGS_AT is None or time.monotonic() - GPU_FLAGS_AT >= 5:
+    if GPU_FLAGS_AT is None or model != GPU_FLAGS_MODEL or time.monotonic() - GPU_FLAGS_AT >= 5:
         GPU_FLAGS_AT = time.monotonic()
         GPU_FLAGS = server_gpu_flags(PORT)
+        GPU_FLAGS_MODEL = model
     return GPU_FLAGS if GPU_FLAGS is not None else (None, None)
 
 
@@ -917,11 +938,11 @@ def render():
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
-        mode, gpus = gpu_flags()
+        mode, gpus = gpu_flags(model)
         extra = ", ".join(x for x in [f"basalt {e['version']}" if e.get("version") else "",
-                                      e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else "",
                                       f"gpu-mode {mode}" if mode else "",
-                                      f"GPUs {gpus}" if mode and gpus else ""] if x)
+                                      f"GPUs {gpus}" if mode and gpus else "",
+                                      e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else ""] if x)
         head_extra = extra
     elif ENGINE == "maya":
         e = (eng or {}).get("engine") or {}
