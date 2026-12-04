@@ -2515,7 +2515,7 @@ class LlmStatsPoolTest(unittest.TestCase):
 
     def test_pool_header_and_slot_labels(self):
         out = self.pool_run(self.POOL, {}, self.rows([0, 0, 1, 1]))
-        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
+        self.assertIn("gpu-mode pool, GPUs 0,1, Q4_K_XL, kv int8", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
@@ -2531,7 +2531,7 @@ class LlmStatsPoolTest(unittest.TestCase):
         out = self.pool_run(self.POOL, {"slot_cards": "0,0,1,1"},
                             [{"id": i, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}
                              for i in range(4)])
-        self.assertIn("kv int8, gpu-mode pool, GPUs 0,1", out.splitlines()[1])
+        self.assertIn("gpu-mode pool, GPUs 0,1, Q4_K_XL, kv int8", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
 
@@ -2549,6 +2549,128 @@ class LlmStatsPoolTest(unittest.TestCase):
         self.assertNotIn("gpu-mode", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
+
+
+class RouterBasaltServer(PoolBasaltServer):
+    props = None           # the /props body the test sets; None leaves the path a 404 (no /props)
+    models = None          # the /v1/models body when the router serves more than one pack
+
+
+class RouterBasaltHandler(PoolBasaltHandler):
+    # the pool stub plus a /props naming the router's active model and its alias in /v1/models
+    def do_GET(self):
+        if self.path == "/props" and self.server.props is not None:
+            self.respond({"/props": self.server.props})
+            return
+        if self.path == "/v1/models" and self.server.models is not None:
+            self.respond({"/v1/models": self.server.models})
+            return
+        super().do_GET()
+
+
+class LlmStatsRouterGpuTest(unittest.TestCase):
+    """A Basalt router's header flags: one engine process per model, so scanning every cmdline can take
+    the --gpu-mode of one engine and the --gpu of another. Both flags must come from the process whose
+    --model is /props' model_path, the active model; without a matching /props no flags at all.
+    The stub ss, nvidia-smi and fake /proc machinery are LlmStatsGpuTest's methods by reference."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    QWEN = "/models/Qwen3.8-FN-UD-Q4_K_XL.basalt"
+    DEEPSEEK = "/models/DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL.vision.basalt"
+    PARKED = ["basalt", "--serve", "--model", QWEN, "--gpu", "0"]
+    ACTIVE = ["basalt", "--serve", "--model", DEEPSEEK, "--gpu", "0,1", "--gpu-mode", "split"]
+
+    def cmdline(self, pid, argv):
+        """Write the pid's cmdline in the fake /proc: argv NUL-joined, as the kernel writes it."""
+        (self.proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+    def router_run(self, model_path):
+        """One frame against a router stub: listener 4000 leads the session holding the parked engine
+        4001 (Qwen, one card) and the active engine 4002 (DeepSeek, split over two cards); /props names
+        model_path, or answers 404 when it is None."""
+        server = RouterBasaltServer(("127.0.0.1", 0), RouterBasaltHandler)
+        server.props = {"model_path": model_path} if model_path else None
+        server.engine = {"version": "0.6.2", "quant": "Q2_K_XL", "kv": "fp8+fp4"}
+        server.slots = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000), 4002: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4002, GPU-BBBB\n")
+        self.cmdline(4001, self.PARKED)
+        self.cmdline(4002, self.ACTIVE)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def test_router_flags_come_from_the_active_engine(self):
+        out = self.router_run(self.DEEPSEEK)
+        self.assertIn("basalt 0.6.2, gpu-mode split, GPUs 0,1, Q2_K_XL, kv fp8+fp4", out.splitlines()[1])
+
+    def test_router_parked_engine_flags_are_ignored(self):
+        out = self.router_run(self.QWEN)   # the active Qwen engine has no gpu-mode, its --gpu 0 shows alone
+        head = out.splitlines()[1]
+        self.assertNotIn("gpu-mode", head)
+        self.assertNotIn("GPUs", head)
+        self.assertTrue(head.endswith("Q2_K_XL, kv fp8+fp4"), head)
+
+    def test_router_without_props_shows_no_flags(self):
+        # /props missing (mid-swap, 503, a timeout, different paths): the engines' flags must never be
+        # mixed, so the header shows neither gpu-mode nor GPUs until /props names the active model again
+        out = self.router_run(None)
+        head = out.splitlines()[1]
+        self.assertNotIn("gpu-mode", head)
+        self.assertNotIn("GPUs", head)
+        self.assertTrue(head.endswith("Q2_K_XL, kv fp8+fp4"), head)
+
+    def load_mod(self, name):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        return mod
+
+    def test_router_flags_refresh_when_the_model_changes(self):
+        # two frames in one process (in-process render, like the multi-port test): /props swaps the
+        # active model between them; the second frame's flags follow the new model right away instead
+        # of staying the old engine's for the rest of the 5 s gpu_flags() cache
+        server = RouterBasaltServer(("127.0.0.1", 0), RouterBasaltHandler)
+        server.engine = {"version": "0.6.2", "quant": "Q2_K_XL", "kv": "fp8+fp4"}
+        server.slots = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server.models = {"data": [{"id": "qwen", "meta": {"n_ctx": 131072}},
+                                  {"id": "deepseek", "meta": {"n_ctx": 131072}}]}
+        server.props = {"model_path": self.DEEPSEEK, "model_alias": "deepseek"}
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000), 4002: (4000, 4000)})
+        self.listen(4000)
+        self.apps.write_text("4001, GPU-AAAA\n4002, GPU-BBBB\n")
+        self.cmdline(4001, self.PARKED)
+        self.cmdline(4002, self.ACTIVE)
+        old_path, old_proc = os.environ["PATH"], os.environ.pop("LLM_STATS_PROC", None)
+        os.environ["PATH"] = f"{self.stub}{os.pathsep}{old_path}"   # the in-process render()'s ss and nvidia-smi too
+        os.environ["LLM_STATS_PROC"] = str(self.proc)
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.addCleanup(os.environ.pop, "LLM_STATS_PROC", old_proc)
+        mod = self.load_mod("llm_stats_router_swap")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(server.server_address[1])]))
+        out = mod.render().splitlines()
+        self.assertIn("model: deepseek", out[0])
+        self.assertIn("gpu-mode split, GPUs 0,1", out[1])
+        server.props = {"model_path": self.QWEN, "model_alias": "qwen"}   # the swap, inside the 5 s window
+        out = mod.render().splitlines()
+        self.assertIn("model: qwen", out[0])
+        head = out[1]
+        self.assertNotIn("gpu-mode", head)   # the new active engine has no mode, its lone card stays hidden
+        self.assertNotIn("GPUs", head)
 
 
 REDISCOVER_STUB = r"""#!/bin/sh
