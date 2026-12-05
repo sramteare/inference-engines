@@ -305,10 +305,11 @@ Environment overrides:
                      Qwen entry is never parked and has no on-disk conversation cache,
                      so every swap back reloads it and its conversations are lost
   ROUTER_DS_PARALLEL=N
-                     router: DeepSeek batch slots, 1-8 (default 4); PARALLEL is not read by
-                     this profile
+                     router: DeepSeek batch slots, 1-8 (default 4 on a tree whose bin/basalt
+                     lists --max-running, else 3); PARALLEL is not read by this profile
   ROUTER_QWEN_PARALLEL=N
-                     router: the batch slots of both Qwen entries, 1-8 (default 4)
+                     router: the batch slots of both Qwen entries, 1-8 (default 4 on a tree
+                     whose bin/basalt lists --max-running, else 2)
   ROUTER_DS_CTX=N    router: DeepSeek max-context, and the context limit opencode is given for its
                      entry (default: 716800)
   ROUTER_QWEN_CTX=N  router: Qwen max-context, and the context limit opencode is given for both
@@ -887,8 +888,6 @@ EOF
     if (( qwen4_renamed )); then
       return 1
     fi
-    ROUTER_DS_PARALLEL="${ROUTER_DS_PARALLEL:-4}"
-    ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-4}"
     ROUTER_DS_CTX="${ROUTER_DS_CTX:-716800}"
     ROUTER_QWEN_CTX="${ROUTER_QWEN_CTX:-262144}"
     ROUTER_QWEN4_35B="${ROUTER_QWEN4_35B:-auto}"
@@ -915,11 +914,11 @@ EOF
     # contexts and the idle timeout feed jq --argjson, so a
     # non-number would kill the config writer rather than be reported here; no
     # leading zeros and at most 9 digits, like the CONV_CACHE_* knobs.
-    if [[ ! "$ROUTER_DS_PARALLEL" =~ ^[1-8]$ ]]; then
+    if [[ -n "${ROUTER_DS_PARALLEL:-}" && ! "$ROUTER_DS_PARALLEL" =~ ^[1-8]$ ]]; then
       echo "llm-serve: router: ROUTER_DS_PARALLEL must be a number from 1 to 8 (got: $ROUTER_DS_PARALLEL)" >&2
       return 1
     fi
-    if [[ ! "$ROUTER_QWEN_PARALLEL" =~ ^[1-8]$ ]]; then
+    if [[ -n "${ROUTER_QWEN_PARALLEL:-}" && ! "$ROUTER_QWEN_PARALLEL" =~ ^[1-8]$ ]]; then
       echo "llm-serve: router: ROUTER_QWEN_PARALLEL must be a number from 1 to 8 (got: $ROUTER_QWEN_PARALLEL)" >&2
       return 1
     fi
@@ -1002,6 +1001,13 @@ EOF
       fi
     done
     set +f
+    if [[ "$router_has_max_running" == true ]]; then
+      ROUTER_DS_PARALLEL="${ROUTER_DS_PARALLEL:-4}"
+      ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-4}"
+    else
+      ROUTER_DS_PARALLEL="${ROUTER_DS_PARALLEL:-3}"
+      ROUTER_QWEN_PARALLEL="${ROUTER_QWEN_PARALLEL:-2}"
+    fi
     # The Qwen4 entry's model file; QWEN4_35B_PACK overrides the path. Computed once
     # here: auto needs to know whether the file is there, =1 is strict about it,
     # and the config writer below reuses this variable.
@@ -1706,7 +1712,7 @@ EOF
             if [[ -z "$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
                   (.provider // {}) | to_entries[]
                   | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-                  | select(.value.models[$m]) | .key' "$cfg")" ]]; then
+                  | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")" ]]; then
               new_alias+=("${lim_alias[i]}")
               missing_i+=("$i")
             fi
@@ -1715,7 +1721,7 @@ EOF
             if ! tpl_list="$(jq -r --arg m "$SYNC_TEMPLATE" --arg port "$PORT" '
                 (.provider // {}) | to_entries[]
                 | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-                | select(.value.models[$m]) | .key' "$cfg")"; then
+                | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
               echo "opencode: cannot read $cfg; context limit not updated." >&2
               return 0
             fi
@@ -1736,7 +1742,7 @@ EOF
           if ! def_list="$(jq -r --arg m "$alias" --arg port "$PORT" '
               (.provider // {}) | to_entries[]
               | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-              | select(.value.models[$m]) | .key' "$cfg")"; then
+              | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
             echo "opencode: cannot read $cfg; context limit not updated." >&2
             return 0
           fi
@@ -1754,7 +1760,7 @@ EOF
             if [[ -z "$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
                   (.provider // {}) | to_entries[]
                   | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-                  | select(.value.models[$m]) | .key' "$cfg")" ]]; then
+                  | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")" ]]; then
               new_alias+=("${lim_alias[i]}")
               for p in "${def_providers[@]}"; do
                 add_prov+=("$p"); add_alias+=("${lim_alias[i]}"); add_ctx+=("${lim_ctx[i]}")
@@ -1778,7 +1784,8 @@ EOF
             | ($more | split(" ")) as $m | ($more_ctx | split(" ")) as $c
             | .provider |= with_entries(
                 .key as $k
-                | if (.value.options.baseURL // "") | contains(":" + $port + "/")
+                | if ((.value.options.baseURL // "") | contains(":" + $port + "/"))
+                    and ((.value.models | type) == "object")
                   then
                     (if ($ap | index($k)) != null
                      then reduce range(0; $m | length) as $j (.;
@@ -1817,7 +1824,7 @@ EOF
           providers="$(jq -r --arg m "${lim_alias[i]}" --arg port "$PORT" '
               (.provider // {}) | to_entries[]
               | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-              | select(.value.models[$m]) | .key' "$cfg")"
+              | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"
           while read -r p; do
             if [[ -n "$p" ]]; then
               echo "opencode: $p/${lim_alias[i]} context -> ${lim_ctx[i]}"
@@ -1852,11 +1859,11 @@ EOF
          && [[ -z "$(jq -r --arg m "$alias" --arg port "$PORT" '
              (.provider // {}) | to_entries[]
              | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-             | select(.value.models[$m]) | .key' "$cfg")" ]]; then
+             | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")" ]]; then
         if ! tpl_list="$(jq -r --arg m "$SYNC_TEMPLATE" --arg port "$PORT" '
             (.provider // {}) | to_entries[]
             | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-            | select(.value.models[$m]) | .key' "$cfg")"; then
+            | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
           echo "opencode: cannot read $cfg; default model not updated." >&2
           return 0
         fi
@@ -1896,7 +1903,7 @@ EOF
       if ! have="$(jq -r --arg m "$m2" --arg port "$PORT" '
           (.provider // {}) | to_entries[]
           | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-          | select(.value.models[$m]) | .key' "$cfg")"; then
+          | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
         echo "opencode: cannot read $cfg; default model not updated." >&2
         return 0
       fi
@@ -1923,7 +1930,7 @@ EOF
           if ! tpl_list="$(jq -r --arg m "$SYNC_TEMPLATE" --arg port "$PORT" '
               (.provider // {}) | to_entries[]
               | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-              | select(.value.models[$m]) | .key' "$cfg")"; then
+              | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
             echo "opencode: cannot read $cfg; default model not updated." >&2
             return 0
           fi
@@ -1937,7 +1944,7 @@ EOF
         if ! def_list="$(jq -r --arg m "$alias" --arg port "$PORT" '
             (.provider // {}) | to_entries[]
             | select((.value.options.baseURL // "") | contains(":" + $port + "/"))
-            | select(.value.models[$m]) | .key' "$cfg")"; then
+            | select((.value.models | type) == "object") | select(.value.models[$m]) | .key' "$cfg")"; then
           echo "opencode: cannot read $cfg; default model not updated." >&2
           return 0
         fi
@@ -1967,6 +1974,7 @@ EOF
           | .provider |= with_entries(
               .key as $k
               | if ($df | index($k)) != null
+                  and ((.value.models | type) == "object")
                 then
                   (if $newdef == "1" and (.value.models[$m] == null)
                    then .value.models[$m] =
