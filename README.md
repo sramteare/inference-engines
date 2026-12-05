@@ -112,7 +112,8 @@ at all. `gpu-mode: split` is written for an entry only when its list has two or 
 cards — on Basalt 0.6.2 a split Qwen entry is never parked and has no on-disk
 conversation cache, so every swap back reloads it and its conversations are lost),
 `ROUTER_DS_PARALLEL` and `ROUTER_QWEN_PARALLEL` (router: DeepSeek and Qwen batch slots,
-1-8, default 4 each; `PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
+1-8, default 4 each on a tree whose `bin/basalt` lists `--max-running`, else 3 and 2;
+`PARALLEL` is ignored), `ROUTER_DS_CTX` (default 716800) and
 `ROUTER_QWEN_CTX` (default 262144) are the two contexts, one per model (the two Qwen
 entries share `ROUTER_QWEN_CTX`), so `CTX` does not apply to `router`; `MODEL_CACHE_MIB`
 (MiB of RAM that parks the entry the router switched away from with its

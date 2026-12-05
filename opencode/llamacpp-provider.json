@@ -10,6 +10,17 @@
         "chunkTimeout": 300000
       },
       "models": {
+        "qwen4-35b-a3b": {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4-35B-A3B (UD-Q8_K_XL, MTP drafter)",
+          "tool_call": true,
+          "reasoning": true,
+          "temperature": true,
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          }
+        },
         "qwen3.8-flash-next": {
           "id": "qwen3.8-flash-next",
           "name": "Qwen3.8-Flash-Next (UD-Q4_K_XL)",
