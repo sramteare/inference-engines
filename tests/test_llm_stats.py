@@ -2622,8 +2622,8 @@ class LlmStatsResidentTest(unittest.TestCase):
     Basalt, co-resident off), keeps today's single section byte for byte."""
     QWEN = "qwen4-35b-a3b"
     DEEPSEEK = "deepseek-v4.1-flash"
-    QWEN_HDR = "qwen4-35b-a3b  cards 0  processing 1/4"
-    DEEPSEEK_HDR = "deepseek-v4.1-flash  cards 1  processing 1/2"
+    QWEN_HDR = "qwen4-35b-a3b  card 0  processing 1/4"
+    DEEPSEEK_HDR = "deepseek-v4.1-flash  card 1  processing 1/2"
     DASH_DETAIL = "        last      - in      - cached  ttft     -     - out      - tok/s  acc   -"
 
     @staticmethod
@@ -2738,14 +2738,14 @@ class LlmStatsResidentTest(unittest.TestCase):
     def test_model_header_names_the_cards_and_the_busy_slots(self):
         mod = self.load_mod("llm_stats_resident_header")
         rows = [{"cards": [0], "is_processing": True}, {"cards": [0]}, {"cards": [1]}]
-        self.assertEqual(mod.model_header(self.QWEN, rows), f"{self.QWEN}  cards 0,1  processing 1/3")
+        self.assertEqual(mod.model_header(self.QWEN, rows), f"{self.QWEN}  pool 0,1  processing 1/3")
         self.assertEqual(mod.model_header(self.QWEN, [{"is_processing": True}]),
                          f"{self.QWEN}  processing 1/1")   # no cards named: no cards column
         wide = mod.model_header("m" * 70, [{"cards": list(range(20)), "is_processing": True}])
         self.assertLessEqual(len(wide), 80)   # the name keeps 8 columns, the counts keep theirs, the cards cut
         self.assertTrue(wide.startswith("mmmmmmm~"), wide)
         self.assertTrue(wide.endswith("processing 1/1"), wide)
-        self.assertIn("cards 0,", wide, wide)   # the first cards stay, the rest counts as "+2"
+        self.assertIn("split 0,", wide, wide)   # the first cards stay, the rest counts as "+2"
         self.assertIn("+2", wide, wide)
 
     def test_model_header_cuts_a_long_cards_list(self):
@@ -2968,6 +2968,166 @@ class LlmStatsResidentGpuTest(unittest.TestCase):
         self.assertEqual(len(slots), 2, out.stdout)
         self.assertTrue(slots[0].startswith("Slot 0 GPU 2  "), out.stdout)
         self.assertTrue(slots[1].startswith("Slot 1 GPU 3  "), out.stdout)
+
+
+class CardsBasaltServer(PoolBasaltServer):
+    cards = None           # the /v1/cards body the test sets; None leaves the path a 404
+    cards_hits = 0         # how many times the script asked for /v1/cards
+
+
+class CardsBasaltHandler(PoolBasaltHandler):
+    # the pool stub plus a /v1/cards naming each card's residents and holder, when the test sets one
+    def do_GET(self):
+        if self.path == "/v1/cards":
+            self.server.cards_hits += 1
+            if self.server.cards is not None:
+                self.respond({"/v1/cards": self.server.cards})
+                return
+        super().do_GET()
+
+
+class LlmStatsCardsTest(unittest.TestCase):
+    """A Basalt router's /v1/cards: which model lives on which card and which card a GPU job holds. The
+    co-resident sub-headers name a resident's mode and cards, the single-model header names the shown
+    model's cards, and every GPU line says what sits on it. The stub ss, nvidia-smi and fake /proc
+    machinery are LlmStatsGpuTest's methods by reference, not by subclassing: its tests must not run a
+    second time."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    CARD0 = LlmStatsGpuTest.CARD0
+    CARD1 = LlmStatsGpuTest.CARD1
+    QWEN = "qwen4-35b-a3b"
+    DEEPSEEK = "deepseek-v4.1-flash"
+
+    def serve(self, slots, cards=None):
+        server = CardsBasaltServer(("127.0.0.1", 0), CardsBasaltHandler)
+        server.slots = slots
+        server.engine = {}
+        server.cards = cards
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    @staticmethod
+    def row(sid, resident, cards, busy=False, **extra):
+        r = {"id": sid, "resident": resident, "cards": cards, "n_ctx": 131072,
+             "is_processing": busy, "ctx_used": 0}
+        r.update(extra)
+        return r
+
+    def test_subheaders_name_the_mode_and_the_cards(self):
+        # qwen sits on one card ("card 0"), deepseek is split over two and its rows name the mode
+        rows = [self.row(0, self.QWEN, [0], True, state="decoding", ctx_used=4096,
+                         generated=512, tok_s=88.4, max_tokens=2048),
+                self.row(1, self.QWEN, [0]),
+                self.row(0, self.DEEPSEEK, [0, 1], True, state="decoding", ctx_used=1024,
+                         generated=256, tok_s=40.0, max_tokens=1024, gpu_mode="split"),
+                self.row(1, self.DEEPSEEK, [0, 1], True, state="decoding", ctx_used=1024,
+                         generated=128, tok_s=30.0, max_tokens=1024, gpu_mode="split"),
+                self.row(2, self.DEEPSEEK, [0, 1], gpu_mode="split"),
+                self.row(3, self.DEEPSEEK, [0, 1], gpu_mode="split")]
+        cards = {"cards": [{"card": 0, "free_mib": 39826, "reserved_by": None,
+                            "residents": [self.QWEN]},
+                           {"card": 1, "free_mib": 4344, "reserved_by": None,
+                            "residents": [self.DEEPSEEK]}]}
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertIn(f"{self.QWEN}  card 0  processing 1/2", lines)
+        self.assertIn(f"{self.DEEPSEEK}  split 0,1  processing 2/4", lines)
+
+    def test_single_gpu_mode_renders_as_the_card_form(self):
+        # Basalt names a one-card model's mode "single": it renders as "card N", the word never prints
+        rows = [self.row(0, self.QWEN, [1], True, state="decoding", ctx_used=4096,
+                         generated=512, tok_s=88.4, max_tokens=2048, gpu_mode="single"),
+                self.row(1, self.QWEN, [1], gpu_mode="single"),
+                self.row(0, self.DEEPSEEK, [0])]
+        server = self.serve(rows)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertIn(f"{self.QWEN}  card 1  processing 1/2", lines)
+        self.assertNotIn("single", out.stdout)
+
+    def test_pool_is_derived_from_two_cards_lists(self):
+        # one resident's two rows sit on different cards: a pool over their union, not a plain list
+        rows = [self.row(0, self.QWEN, [0]),
+                self.row(1, self.QWEN, [1]),
+                self.row(0, self.DEEPSEEK, [0])]
+        server = self.serve(rows)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertIn(f"{self.QWEN}  pool 0,1  processing 0/2", lines)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+
+    def test_gpu_lines_name_the_residents_and_the_holder(self):
+        cards = {"cards": [{"card": 0, "free_mib": 39826, "reserved_by": None,
+                            "residents": [self.QWEN]},
+                           {"card": 1, "free_mib": 4344, "reserved_by": "film-clean",
+                            "residents": ["hold:film-clean"]}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        gpu = [ln for ln in out.stdout.splitlines() if ln.startswith("GPU")]
+        self.assertEqual(gpu, [f"{self.CARD0}  {self.QWEN}", f"{self.CARD1}  held film-clean"])
+
+    def test_head_extra_names_the_shown_models_card(self):
+        # a single model on card 1 and no --gpu-mode: the second header line names its card
+        cards = {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                            "residents": ["other-model"]},
+                           {"card": 1, "free_mib": 200, "reserved_by": None,
+                            "residents": ["basalt-test"]}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("card 1", out.stdout.splitlines()[1])
+
+    def test_cards_404_keeps_today_s_gpu_lines_and_header(self):
+        # an older Basalt answers 404 for /v1/cards: the script still asks, then falls back to HEAD's lines
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0},
+                {"id": 1, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=None)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertGreaterEqual(server.cards_hits, 1)   # the script asked for /v1/cards ...
+        lines = out.stdout.splitlines()
+        gpu = [ln for ln in lines if ln.startswith("GPU")]
+        self.assertEqual(gpu, [self.CARD0, self.CARD1])   # ... and fell back to HEAD's plain lines
+        self.assertEqual(lines[0], f"Basalt @ http://127.0.0.1:{server.server_address[1]}   "
+                                   f"model: basalt-test   ctx: 131072")
+        self.assertNotIn("card", lines[1])
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+
+    def test_long_names_stay_within_80_columns(self):
+        long_res = "qwen4-35b-a3b-with-a-resident-name-so-long-it-will-not-fit"
+        long_holder = "film-clean-production-hold-job-with-an-extremely-long-name"
+        cards = {"cards": [{"card": 0, "free_mib": 1, "reserved_by": None, "residents": [long_res]},
+                           {"card": 1, "free_mib": 1, "reserved_by": long_holder, "residents": []}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        gpu = [ln for ln in lines if ln.startswith("GPU")]
+        self.assertTrue(gpu[0].endswith("~"), gpu[0])   # the long resident name is cut
+        self.assertTrue(gpu[1].endswith("~"), gpu[1])   # the long holder name is cut
 
 
 class RouterBasaltServer(PoolBasaltServer):

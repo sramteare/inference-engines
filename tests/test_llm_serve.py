@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "bin" / "llm-serve"
+SCRIPT = Path(os.environ.get("LLM_SERVE_SCRIPT") or ROOT / "bin" / "llm-serve")
 # the Basalt build the router profile runs on, same default as the script's
 BASALT_TREE = os.environ.get("BASALT_ROUTER_DIR") or os.path.expanduser("~/dev/basalt-builds/basalt-062")
 # the Basalt build that runs Qwen4 (its engine lists --max-running); the loader test
@@ -2845,6 +2845,12 @@ class LlmServeStatsTest(unittest.TestCase):
         ss = self.stub_bin / "ss"
         ss.write_text("#!/bin/sh\nexit 0\n")
         ss.chmod(0o755)
+        # Stub nvidia-smi too: the real machine has live GPUs and --status maps
+        # engine pids to real cards through it; the empty stub reports no
+        # compute app, and the tests that need cards rewrite it.
+        smi = self.stub_bin / "nvidia-smi"
+        smi.write_text("#!/bin/sh\nexit 0\n")
+        smi.chmod(0o755)
         self.procs = []
 
     def tearDown(self):
@@ -3106,6 +3112,264 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertIn(f"== port {port} | engine Basalt | profile router | model qwen3.8-flash-next",
                       out.stdout)
         self.assertNotIn("model deepseek", out.stdout)
+
+    def run_status(self, port):
+        return subprocess.run(
+            [str(self.bin / "llm-serve"), "--status", "--port", str(port)],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                 "HOME": str(self.tmp / "home"),
+                 "LOG_DIR": str(self.logs)})
+
+    def test_status_lists_every_resident_of_a_cards_router(self):
+        # A Basalt router answers /v1/cards: the header's model is every loaded
+        # model - the residents of all cards, first-seen order, "hold:" names
+        # parked rather than loaded, joined with " + " - not the single id a
+        # /v1/models or /props answer would give.
+        class CardsRouterHandler(BaseHTTPRequestHandler):
+            ROUTER_CARDS = {"cards": [
+                {"card": 0, "residents": ["qwen4-35b-a3b"], "reserved_by": None},
+                {"card": 1, "residents": ["deepseek-v4.1-flash", "hold:qwen3.8-flash-next"],
+                 "reserved_by": None},
+            ]}
+            ROUTER_MODELS = {"data": [
+                {"id": "qwen4-35b-a3b", "status": {"value": "loaded"}},
+                {"id": "deepseek-v4.1-flash", "status": {"value": "loaded"}},
+            ]}
+
+            def do_GET(self):
+                body = {"/v1/cards": self.ROUTER_CARDS,
+                        "/v1/models": self.ROUTER_MODELS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), CardsRouterHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-router.json"))
+        self.stub_ss((port, pid))
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(
+            f"== port {port} | engine Basalt | profile router | model qwen4-35b-a3b + deepseek-v4.1-flash",
+            out.stdout)
+        self.assertNotIn("hold:", out.stdout)
+
+    def test_status_header_unchanged_when_v1_cards_is_missing(self):
+        # A server without /v1/cards (404 here) keeps today's header byte for
+        # byte: the model still comes from /v1/models refined by /props.
+        class NoCardsRouterHandler(BaseHTTPRequestHandler):
+            ROUTER_MODELS = {"data": [
+                {"id": "deepseek-v4.1-flash", "status": {"value": "unloaded"}},
+                {"id": "qwen3.8-flash-next", "status": {"value": "loaded"}},
+                {"id": "qwen3.8-flash-next-vision", "status": {"value": "loaded"}},
+            ]}
+            ROUTER_PROPS = {"model_alias": "qwen3.8-flash-next"}
+
+            def do_GET(self):
+                body = {"/v1/models": self.ROUTER_MODELS, "/props": self.ROUTER_PROPS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), NoCardsRouterHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-router.json"))
+        self.stub_ss((port, pid))
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"== port {port} | engine Basalt | profile router | model qwen3.8-flash-next",
+                      out.stdout)
+
+    def test_status_single_model_basalt_server_is_not_a_router(self):
+        # A single-model Basalt server answers /v1/cards too: it wraps its one
+        # model in a router internally. Without basalt-router.json on the
+        # command line and with a single id from /v1/models it is not a router:
+        # the header keeps the profile and model the other answers give it.
+        class SingleModelBasaltHandler(BaseHTTPRequestHandler):
+            MODELS = {"data": [{"id": "qwen4-35b-a3b", "status": {"value": "loaded"}}]}
+            CARDS = {"cards": [{"card": 0, "residents": ["qwen4-35b-a3b"],
+                                "reserved_by": None}]}
+
+            def do_GET(self):
+                body = {"/v1/models": self.MODELS, "/v1/cards": self.CARDS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), SingleModelBasaltHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-qwen.json"))
+        self.stub_ss((port, pid))
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"== port {port} | engine Basalt | profile qwen | model qwen4-35b-a3b",
+                      out.stdout)
+        self.assertNotIn("profile router", out.stdout)
+
+    def test_status_two_model_server_without_router_config_is_a_router(self):
+        # No basalt-router.json on the command line, but /v1/models lists two
+        # ids: the server is a router, and /v1/cards names its loaded models.
+        class TwoModelBasaltHandler(BaseHTTPRequestHandler):
+            MODELS = {"data": [{"id": "qwen4-35b-a3b", "status": {"value": "loaded"}},
+                               {"id": "deepseek-v4.1-flash", "status": {"value": "loaded"}}]}
+            CARDS = {"cards": [{"card": 0, "residents": ["qwen4-35b-a3b"], "reserved_by": None},
+                               {"card": 1, "residents": ["deepseek-v4.1-flash"], "reserved_by": None}]}
+
+            def do_GET(self):
+                body = {"/v1/models": self.MODELS, "/v1/cards": self.CARDS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), TwoModelBasaltHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        pid = self.fake_listener(port, "basalt", "serve", "--config",
+                                 str(self.logs / "basalt-qwen.json"))
+        self.stub_ss((port, pid))
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(
+            f"== port {port} | engine Basalt | profile router | model qwen4-35b-a3b + deepseek-v4.1-flash",
+            out.stdout)
+
+    def test_status_engine_line_shows_its_alias_and_cards(self):
+        # An engine line (bin/basalt --serve ...) gets its alias, the real
+        # cards and the gpu-mode appended after the ps columns; the command is
+        # cut to keep the line within 150 columns, the label is not. The cards
+        # are nvidia-smi's (the pid sits on GPU-aaa and GPU-bbb, cards 0 and
+        # 1), not the cmdline's --gpu: Basalt runs the engine with
+        # CUDA_VISIBLE_DEVICES set, so --gpu 1,0 there would be the visible
+        # cards in the wrong order.
+        port = free_port()
+        pid = self.fake_listener(port, "/x/bin/basalt",
+                                 "--serve", "--model", "/x/models/Qwen4-35B.basalt",
+                                 "--alias", "qwen4-35b-a3b",
+                                 "--gpu", "1,0", "--gpu-mode", "pool")
+        self.stub_ss((port, pid))
+        smi = self.stub_bin / "nvidia-smi"
+        smi.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            f"  *--query-compute-apps*) printf '%s, GPU-aaa\\n%s, GPU-bbb\\n' {pid} {pid} ;;\n"
+            "  *--query-gpu*) printf '0, GPU-aaa\\n1, GPU-bbb\\n' ;;\n"
+            "esac\n"
+            "exit 0\n")
+        smi.chmod(0o755)
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if str(pid) in l and "--serve" in l]
+        self.assertEqual(len(lines), 1, out.stdout)
+        self.assertTrue(lines[0].endswith(" [qwen4-35b-a3b cards 0,1 mode pool]"), lines[0])
+        self.assertLessEqual(len(lines[0]), 150)
+
+    def test_status_engine_line_cards_come_from_nvidia_smi(self):
+        # The engine's --gpu 0 is an index among the cards visible to it
+        # (CUDA_VISIBLE_DEVICES), not a real card: nvidia-smi puts the pid on
+        # card 1, and that is what the label must say.
+        port = free_port()
+        pid = self.fake_listener(port, "/x/bin/basalt",
+                                 "--serve", "--model", "/x/models/Qwen4-35B.basalt",
+                                 "--alias", "qwen4-35b-a3b",
+                                 "--gpu", "0", "--gpu-mode", "pool")
+        self.stub_ss((port, pid))
+        smi = self.stub_bin / "nvidia-smi"
+        smi.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            f"  *--query-compute-apps*) printf '%s, GPU-bbb\\n' {pid} ;;\n"
+            "  *--query-gpu*) printf '0, GPU-aaa\\n1, GPU-bbb\\n' ;;\n"
+            "esac\n"
+            "exit 0\n")
+        smi.chmod(0o755)
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if str(pid) in l and "--serve" in l]
+        self.assertEqual(len(lines), 1, out.stdout)
+        self.assertTrue(lines[0].endswith(" [qwen4-35b-a3b cards 1 mode pool]"), lines[0])
+        self.assertLessEqual(len(lines[0]), 150)
+        self.assertNotIn("cards 0", out.stdout)
+
+    def test_status_engine_line_falls_back_to_the_model_file_name(self):
+        # No --alias on the engine line: the --model file name stands in, and
+        # with no --gpu or --gpu-mode there is no cards or mode part.
+        port = free_port()
+        pid = self.fake_listener(port, "/x/bin/basalt",
+                                 "--serve", "--model", "/x/models/DeepSeek-V4.1-Flash.basalt")
+        self.stub_ss((port, pid))
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if str(pid) in l and "--serve" in l]
+        self.assertEqual(len(lines), 1, out.stdout)
+        self.assertTrue(lines[0].endswith(" [DeepSeek-V4.1-Flash.basalt]"), lines[0])
+        self.assertLessEqual(len(lines[0]), 150)
+
+    def test_proc_cmdline_is_silent_and_keeps_the_status(self):
+        # A process that exits between listing and reading its cmdline: the
+        # /proc read must not print the shell's redirect error, the live read
+        # must keep succeeding, and the dead read must stay a failure.
+        helpers = subprocess.run(
+            ["sed", "-n", "/^main()/q;p", str(SCRIPT)],
+            capture_output=True, text=True, check=True).stdout
+        proc = subprocess.run(
+            ["bash", "-c", helpers
+             + '\nproc_cmdline "$$" && live=0 || live=1'
+             + '\nproc_cmdline 999999999 && dead=0 || dead=1'
+             + '\nprintf "live=%s dead=%s\\n" "$live" "$dead" >&2\n'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.stderr, "live=0 dead=1\n")
+        self.assertTrue(proc.stdout.startswith("bash -c"), proc.stdout[:40])
 
     def run_stop(self, *args):
         # --stop the way run_ports runs --ports: the same env, so the same stub

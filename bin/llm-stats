@@ -199,11 +199,26 @@ def server_info():
     return model, ctx
 
 
-def gpu(indices=None):
+def card_on(idx, cards):
+    """What a server_cards() map names on card idx: the resident model names joined with "+", or
+    "held <holder>" for a card whose reserved_by names a GPU job (a "hold:" resident is never a model);
+    "" when the map says nothing about the card."""
+    c = cards.get(idx) if isinstance(cards, dict) else None
+    if not isinstance(c, dict):
+        return ""
+    if c.get("reserved_by"):
+        return f"held {c['reserved_by']}"
+    names = [n for n in c.get("residents") or []
+             if isinstance(n, str) and n and not n.startswith("hold:")]
+    return "+".join(names)
+
+
+def gpu(indices=None, cards=None):
     """One line per card whose index is in indices (None, or no match, = every card). A row is skipped when its
     index is not an integer or it has other than exactly 6 fields; in a usable row a field that is not a number
     shows as "-" in the column width a number would have. "GPU n/a" when nvidia-smi fails, is missing or times
-    out, or when no row is usable."""
+    out, or when no row is usable. With a server_cards() map, every line gets what is on that card after two
+    spaces (card_on()), the names cut with a "~" to keep the line within 80 columns."""
     def cell(s, spec, dash, scale=1):   # a field as a number, or the dash padded to that column's width
         try:
             return format(float(s) / scale, spec)
@@ -230,7 +245,13 @@ def gpu(indices=None):
             mu = cell(fields[2], "5.1f", "    -", 1024)
             mt = cell(fields[3], ".1f", "-", 1024)
             pw = cell(fields[4], "5.0f", "    -")
-            rows.append((idx, f"GPU {idx} {u}%  VRAM {mu}/{mt} GiB  {pw} W  {fields[5]} C"))
+            ln = f"GPU {idx} {u}%  VRAM {mu}/{mt} GiB  {pw} W  {fields[5]} C"
+            if cards is not None:   # what /v1/cards names on this card, cut to keep the line inside 80
+                on = card_on(idx, cards)
+                room = 80 - len(ln) - 2
+                if on and room > 0:
+                    ln = f"{ln}  {_cut(on, room)}"
+            rows.append((idx, ln))
         if not rows:
             raise ValueError("no parsable nvidia-smi line")
         if indices:
@@ -353,6 +374,31 @@ def server_gpu_flags(port):
         return mode, gpus
     except Exception:
         return None, None
+
+
+def server_cards():
+    """The Basalt router's /v1/cards: {card index: {"reserved_by": holder or None, "residents": [names]}}.
+    "residents" are the models on that card, a name starting with "hold:" a GPU job holding it, and
+    "reserved_by" names the holder. None when the read fails or the body is unusable (an older Basalt
+    answers 404), so every caller falls back to what it prints without it."""
+    try:
+        j = get("/v1/cards")
+        j = j if isinstance(j, dict) else {}   # tolerate a malformed body: keep only dict entries
+        out = {}
+        for c in j.get("cards") or []:
+            if not isinstance(c, dict):
+                continue
+            i = c.get("card")
+            if isinstance(i, bool) or not isinstance(i, int):
+                continue
+            res = c.get("residents")
+            res = [n for n in res if isinstance(n, str) and n] if isinstance(res, list) else []
+            holder = c.get("reserved_by")
+            out[i] = {"reserved_by": holder if isinstance(holder, str) and holder else None,
+                      "residents": res}
+        return out or None
+    except Exception:
+        return None
 
 
 def gpu_indices():
@@ -829,27 +875,55 @@ def join_names(names, room):
 
 
 def model_header(name, rows):
-    """One co-resident's line above its slots: the resident's name, the cards its rows sit on and how many of
-    its slots are busy, e.g. "qwen4-35b-a3b  cards 0  processing 1/4". Inside 80 columns: the counts keep
-    their columns, the name gives way but keeps at least 8 columns (cut with a "~"), and a cards list too
-    long for what is left is cut to its first cards and a "+N" for the rest."""
+    """One co-resident's line above its slots: the resident's name, its mode and the cards its rows sit on,
+    and how many of its slots are busy, e.g. "qwen4-35b-a3b  card 0  processing 1/4" or
+    "deepseek-v4.1-flash  split 0,1  processing 2/4". The mode is the rows' "gpu_mode" when one names it
+    ("single" is Basalt's name for the one-card form: it renders as "card N" / "cards a,b" and the word is
+    never printed), else the rows' cards say it: several distinct cards lists are a pool over their union,
+    one list of 2+ cards a split, one card a "card N", and nothing usable is shown as today. Inside 80
+    columns: the counts keep their columns, the name gives way but keeps at least 8 columns (cut with a
+    "~"), and a mode and cards list too long for what is left are cut to their first cards and a "+N"
+    for the rest."""
     rows = rows if isinstance(rows, list) else []
-    cards = []
+    lists = []   # the resident's distinct usable cards lists, in first-seen order
     for r in rows:
-        for c in row_cards(r) or ():   # only a usable list of ints names cards: anything else is unknown
-            if c not in cards:
-                cards.append(c)
+        c = row_cards(r)   # only a usable list of ints names cards: anything else is unknown
+        if c is not None and c not in lists:
+            lists.append(c)
+    cards = []   # the cards they cover, in order: the union of the lists
+    for c in lists:
+        for x in c:
+            if x not in cards:
+                cards.append(x)
+    mode = next((r.get("gpu_mode") for r in rows
+                 if isinstance(r, dict) and isinstance(r.get("gpu_mode"), str) and r.get("gpu_mode")),
+                None)
+    if mode is None and lists:
+        if len(lists) > 1:
+            mode = "pool"   # replicas on different cards lists: one model pooled over their union
+        elif len(lists[0]) > 1:
+            mode = "split"   # one list of 2+ cards: the model split across them
     busy = sum(1 for r in rows if isinstance(r, dict) and r.get("is_processing"))
     proc = f"processing {busy}/{len(rows)}"
-    full = (f"  cards {','.join(str(c) for c in cards)}" if cards else "") + f"  {proc}"
-    if len(name) + len(full) <= 80:   # the name, the full cards list and the counts all fit: today's line
+    if cards and (mode is None or mode == "single"):   # "single" is Basalt's name for the one-card form
+        part = (f"card {cards[0]}" if len(cards) == 1
+                else f"cards {','.join(str(c) for c in cards)}")
+    elif cards:
+        part = f"{mode} {','.join(str(c) for c in cards)}"
+    elif mode and mode != "single":   # a mode the rows name but no usable cards: the mode alone; never "single"
+        part = mode
+    else:
+        part = ""
+    full = (f"  {part}" if part else "") + f"  {proc}"
+    if len(name) + len(full) <= 80:   # the name, the mode and cards and the counts all fit: today's line
         return name + full
     name = _cut(name, max(8, 80 - len(full)))   # the counts keep their columns; the name keeps 8 columns
+    word = part.split(" ", 1)[0] if part else ""   # the mode, "card" or "cards": the word before the list
     part = ""
     if cards:
         room = 80 - len(name) - len(proc) - 4   # what is left of the 80 columns for the cards part
         for k in range(len(cards), 0, -1):   # the cards list gives way: first cards, then "+N"
-            cand = f"cards {','.join(str(c) for c in cards[:k])}"
+            cand = f"{word} {','.join(str(c) for c in cards[:k])}"
             if k < len(cards):
                 cand += f" +{len(cards) - k}"
             if len(cand) <= room:
@@ -1033,6 +1107,7 @@ def render():
     slots = slots if isinstance(slots, list) else []   # a null body failed the read: render as idle
     groups = model_groups(slots) if ENGINE == "basalt" else []   # co-resident: one group per resident
     resident = len([g for g in groups if g[0]]) > 1   # two or more residents at once: a slot section each
+    cards_map = server_cards() if ENGINE == "basalt" else None   # /v1/cards read once per frame; None = unknown
     if ENGINE == "basalt":
         total_sample(slots, (eng or {}).get("requests"))   # --once frames sample too: a single one just measures nothing
     if ctx is None and slots:
@@ -1054,9 +1129,20 @@ def render():
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
         mode, gpus = gpu_flags(model)
+        card_part = ""   # single-section view with no mode: the shown model's cards from /v1/cards
+        if not mode and not resident and cards_map:
+            names = {model} if isinstance(model, str) and model else set()
+            for g in groups:
+                if isinstance(g[0], str) and g[0]:   # the one resident's rows tag, when there is one
+                    names.add(g[0])
+            on = sorted(i for i, c in cards_map.items() if any(n in c["residents"] for n in names))
+            if on:
+                card_part = (f"card {on[0]}" if len(on) == 1
+                             else f"cards {','.join(str(c) for c in on)}")
         extra = ", ".join(x for x in [f"basalt {e['version']}" if e.get("version") else "",
                                       f"gpu-mode {mode}" if mode else "",
                                       f"GPUs {gpus}" if mode and gpus else "",
+                                      card_part,
                                       e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else ""] if x)
         head_extra = extra
     elif ENGINE == "maya":
@@ -1406,7 +1492,7 @@ def render():
         prefix = f"Slot {sid}     "
         lines.append(f"{prefix}{state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
 
-    lines.extend(gpu(gpu_indices()).splitlines())
+    lines.extend(gpu(gpu_indices(), cards_map).splitlines())
     lines.append("-" * 72)
     # Maya's avg covers only the requests its list holds, not the server's whole uptime; the whole footer stays
     # inside 80 columns
