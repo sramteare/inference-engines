@@ -701,14 +701,20 @@ def k_field(v, cap):
     return f"{k:5.1f}k" if k < 999.95 else f"{k:5.0f}k"
 
 
-def rec_owner(r, start_slot):
-    """The slot a finished record belongs to. Basalt's own "slot" field is only the lowest free index
-    unless /slots was read while the request ran, so a pool record can name another slot's row: its
-    start time, which the busy row carries as "started", names the row that really ran it."""
+def rec_owner(r, start_slot, resident, first_cards):
+    """The (resident, cards, slot) a finished record belongs to, and whether its start time named the row
+    (True) or its slot number did (False). Basalt's own "slot" field is only the lowest free index unless
+    /slots was read while the request ran, so a pool record can name another slot's row: its start time,
+    which the busy row carries as "started", names the row that really ran it. `resident` is the model the
+    record's /metrics lists (its engine.model) and `first_cards` the cards of that resident's
+    first-listed replica, the one /metrics reports: a record matched by its slot number belongs there,
+    never to another replica of the same resident or to another resident's rows."""
     t = r.get("time")
     if is_num(t) and t in start_slot:
-        return start_slot[t]
-    return r.get("slot")
+        own = start_slot[t]
+        if own[0] == resident:
+            return own, True
+    return (resident, first_cards, r.get("slot")), False
 
 
 def slot_last(rec):
@@ -752,6 +758,104 @@ def slot_last(rec):
         a = f"{max(0, min(100, round(acc / off * 100)))}%"
     return (" " * 8 + "last  " + cell(p, 5) + " in " + cell(c, 6) + " cached  ttft" + cell(t, 6)
             + " " + cell(o, 5) + " out " + cell(d, 6) + " tok/s  acc" + cell(a, 4))
+
+
+def row_resident(s):
+    """The model a /slots row belongs to: Basalt's co-resident "resident" tag (the alias of the model that
+    owns the slot), None when the row names none (older Basalt, co-resident off). The row's "model" field
+    is the model of the request running in it, null when idle, and never says who owns the row."""
+    n = s.get("resident") if isinstance(s, dict) else None
+    return n if isinstance(n, str) and n else None
+
+
+def row_cards(s):
+    """The row's "cards" as a tuple of ints, or None when the row names no usable list: a co-resident row's
+    cards tell apart the replicas of a pooled model, which share the resident and number their rows from 0
+    each. A bool, a number, a string, an empty list or a list holding a non-int is unknown."""
+    c = s.get("cards") if isinstance(s, dict) else None
+    if not isinstance(c, list) or not c:
+        return None
+    if any(isinstance(x, bool) or not isinstance(x, int) for x in c):
+        return None
+    return tuple(c)
+
+
+def row_key(s):
+    """The key a finished record must match this row on: (resident, cards, id). A pooled model's replicas
+    share the resident and repeat the row ids, so the cards tell them apart; a row naming no resident
+    (older Basalt, co-resident off) keeps the old id-only key."""
+    res = row_resident(s)
+    sid = s.get("id", 0) if isinstance(s, dict) else 0
+    return (None, None, sid) if res is None else (res, row_cards(s), sid)
+
+
+def model_groups(slots):
+    """The /slots rows split by the resident model each one belongs to, in first-seen order:
+    [(name or None, [rows])]. Basalt's co-resident option loads several models at once and tags every row
+    with the resident that owns it and its cards; an older Basalt (or co-resident off) names none, so every
+    row lands in one None group and the frame keeps its single slot section. Row ids repeat across models,
+    so a row belongs to its resident, never to its id."""
+    groups = []
+    for s in slots if isinstance(slots, list) else []:
+        n = row_resident(s)
+        for g in groups:
+            if g[0] == n:
+                g[1].append(s)
+                break
+        else:
+            groups.append((n, [s]))
+    return groups
+
+
+def _cut(text, room):
+    """text inside room columns, a "~" tail marking the cut: the frame's one way of fitting a long name."""
+    return text if len(text) <= room else (text[:max(room, 0) - 1] + "~" if room > 1 else text[:max(room, 0)])
+
+
+def join_names(names, room):
+    """`names` joined with " + " inside room columns: as many leading names as fit, then "+N" for the ones
+    that did not. One name alone too long for the room is cut with a "~" tail; with several names the first
+    gives way to its own "+N" rather than let the count disappear."""
+    names = list(names)
+    for k in range(len(names), 0, -1):
+        out = " + ".join(names[:k]) + (f" +{len(names) - k}" if k < len(names) else "")
+        if len(out) <= room:
+            return out
+    if len(names) > 1:
+        more = f" +{len(names) - 1}"
+        if room - len(more) > 0:   # the first name is cut to make room for the count
+            return _cut(names[0], room - len(more)) + more
+    return _cut(names[0], room) if names else ""
+
+
+def model_header(name, rows):
+    """One co-resident's line above its slots: the resident's name, the cards its rows sit on and how many of
+    its slots are busy, e.g. "qwen4-35b-a3b  cards 0  processing 1/4". Inside 80 columns: the counts keep
+    their columns, the name gives way but keeps at least 8 columns (cut with a "~"), and a cards list too
+    long for what is left is cut to its first cards and a "+N" for the rest."""
+    rows = rows if isinstance(rows, list) else []
+    cards = []
+    for r in rows:
+        for c in row_cards(r) or ():   # only a usable list of ints names cards: anything else is unknown
+            if c not in cards:
+                cards.append(c)
+    busy = sum(1 for r in rows if isinstance(r, dict) and r.get("is_processing"))
+    proc = f"processing {busy}/{len(rows)}"
+    full = (f"  cards {','.join(str(c) for c in cards)}" if cards else "") + f"  {proc}"
+    if len(name) + len(full) <= 80:   # the name, the full cards list and the counts all fit: today's line
+        return name + full
+    name = _cut(name, max(8, 80 - len(full)))   # the counts keep their columns; the name keeps 8 columns
+    part = ""
+    if cards:
+        room = 80 - len(name) - len(proc) - 4   # what is left of the 80 columns for the cards part
+        for k in range(len(cards), 0, -1):   # the cards list gives way: first cards, then "+N"
+            cand = f"cards {','.join(str(c) for c in cards[:k])}"
+            if k < len(cards):
+                cand += f" +{len(cards) - k}"
+            if len(cand) <= room:
+                part = cand
+                break
+    return name + (f"  {part}" if part else "") + f"  {proc}"
 
 
 def _fold(iv, done_s, cut):
@@ -927,13 +1031,24 @@ def render():
     except Exception:
         slots = []
     slots = slots if isinstance(slots, list) else []   # a null body failed the read: render as idle
+    groups = model_groups(slots) if ENGINE == "basalt" else []   # co-resident: one group per resident
+    resident = len([g for g in groups if g[0]]) > 1   # two or more residents at once: a slot section each
     if ENGINE == "basalt":
         total_sample(slots, (eng or {}).get("requests"))   # --once frames sample too: a single one just measures nothing
     if ctx is None and slots:
         ctx = slots[0].get("n_ctx")
 
     lines = []
-    head = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: {model}   ctx: {ctx if ctx else '-'}"
+    head_pre = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: "
+    ctx_suf = f"   ctx: {ctx if ctx else '-'}"
+    shown = model
+    if resident:   # the header names every resident its slots belong to, shortened to stay inside 80 columns
+        names = [g[0] for g in groups if g[0]]
+        room = 80 - len(head_pre) - len(ctx_suf)
+        # a long BASE can leave no room at all: the old header always printed the model, so the first
+        # resident's name prints whole and the frame's final 80-column cut is what fits it
+        shown = join_names(names, room) if room > 0 else names[0]
+    head = head_pre + shown + ctx_suf
     head_extra = ""   # Basalt/Maya engine extras on a second line, so the header fits 80 columns
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
     if ENGINE == "basalt":
@@ -1196,16 +1311,29 @@ def render():
                 gpu_list = None
     start_slot = {}
     if ENGINE == "basalt":
-        last_rec = PREV.setdefault("last_rec", {})   # each Basalt slot's newest finished-request record
-        start_slot = PREV.setdefault("start_slot", {})   # a request's start time -> the row that ran it
+        last_rec = PREV.setdefault("last_rec", {})   # each row's newest finished record: (resident, cards, id) -> record
+        start_slot = PREV.setdefault("start_slot", {})   # a request's start time -> the (resident, cards, id) that ran it
         for s in slots:   # learned while the row is still busy: the record only carries its start time
             t = s.get("started") if s.get("is_processing") else None
             if is_num(t):
-                start_slot[t] = s.get("id", 0)
+                start_slot[t] = row_key(s)
         while len(start_slot) > 64:   # the newest starts only: the map may not grow with the uptime
             del start_slot[min(start_slot)]
-    for s in slots:
+        em = ((eng or {}).get("engine") or {}).get("model")   # the model whose finished requests /metrics lists
+        rec_res = em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None
+        # records belong only to that resident's rows; rows naming no resident keep the old id-only match
+        first_cards = next((row_key(s)[1] for s in slots if row_resident(s) == rec_res), None)
+        # /metrics reports the resident's first-listed replica: a record matched by slot number lands there
+        given = set()   # keys that already took this frame's record: null-card replicas share one key
+    slot_rows = []   # (sub-header or "", row): a co-resident's rows under its own header, one section
+    for n, rows in (groups if resident else [(None, slots)]):   # otherwise today's single section, in order
+        hdr = model_header(n, rows) if n else ""
+        slot_rows.extend((hdr if i == 0 else "", s) for i, s in enumerate(rows))
+    for hdr, s in slot_rows:
+        if hdr:
+            lines.append(hdr)
         sid = s.get("id", 0)
+        rkey = row_key(s)   # records match the row on (resident, cards, id): replicas repeat resident and id
         n_ctx = s.get("n_ctx", 0) or 1
         state = "busy" if s.get("is_processing") else "idle"
         if ENGINE == "maya":
@@ -1222,8 +1350,12 @@ def render():
             used = s.get("ctx_used", 0)
             cap = n_ctx if is_num(n_ctx) else 0.0
             frac = min(max(0.0, used), n_ctx) / n_ctx if is_num(used) and is_num(n_ctx) and n_ctx > 0 else 0.0
-            c = s.get("card") if gpu_label else None
-            g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
+            cards = row_cards(s) if rkey[0] is not None else None   # only a co-resident row's cards label its slot
+            if gpu_label and cards is not None:
+                g = str(cards[0]) if len(cards) == 1 else ",".join(str(c) for c in cards)
+            else:
+                c = s.get("card") if gpu_label else None
+                g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
             prefix = f"Slot {sid} GPU {g}  " if gpu_label else f"Slot {sid}".ljust(14)
             live = ""
             if word == "decode":   # clamped into their columns: a huge or unusable value dashes, never runs
@@ -1238,14 +1370,23 @@ def render():
             lines.append(f"{prefix}{word:<7} {k_field(used, cap)}/{ctx} "
                          f"{bar_bare(frac, 16)}{live}".rstrip())
             recs = (eng or {}).get("requests")
-            rec = next((r for r in (recs if isinstance(recs, list) else []) if isinstance(r, dict)
-                        and rec_owner(r, start_slot) == sid), None)
+            rec = None
+            for r in (recs if isinstance(recs, list) else []):
+                if not isinstance(r, dict):
+                    continue
+                own, by_time = rec_owner(r, start_slot, rec_res, first_cards)
+                if own == rkey and (by_time or rkey[0] is None or rkey not in given):
+                    rec = r   # a record matched by slot number shows on the first row of its key only
+                    break
             held = rec   # a record listed now is shown now, whatever the row's id is made of
             if isinstance(sid, (bool, int, float, str)):   # an unusable id cannot index the holds
                 if rec is not None:
-                    last_rec[sid] = rec   # the record may drop out of /metrics while the slot rests: hold it
+                    last_rec[rkey] = rec   # the record may drop out of /metrics while the slot rests: hold it
+                    given.add(rkey)   # replicas sharing the key: the record is this row's, this frame
                 else:
-                    held = last_rec.get(sid)
+                    held = last_rec.get(rkey) if rkey[0] is None or rkey not in given else None
+                    if held is not None:
+                        given.add(rkey)   # the held record belongs to the first row of the key the same way
             detail = slot_last(held)
             if not ONCE and sys.stdout.isatty():
                 detail = "\033[2m" + detail + "\033[0m"   # the last request is history: dim it
