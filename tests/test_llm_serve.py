@@ -3021,6 +3021,82 @@ class LlmServeStatsTest(unittest.TestCase):
         self.stub_ss((port, p.pid))
         return p.pid
 
+    def fake_engine_server(self, port, config, packs):
+        # A basalt-named server process (argv like a real one: serve --config)
+        # that spawns one engine child per pack - basalt-named, --serve --model
+        # <pack>, no --alias, the way a router starts its engines - and sleeps.
+        # The engine pids go to a file so the test can map them to cards through
+        # the nvidia-smi stub. The stub `ss` is left to the test: a run with two
+        # such servers stubs both ports in one stub_ss call.
+        pidfile = self.tmp / f"engine-pids-{port}"
+        code = (
+            "import os, subprocess, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "pidfile, packs = args[3], args[4:]\n"
+            "srv = '--serv' + 'e'\n"
+            "py = os.environ['ENGINE_PYTHON']\n"
+            "kids = [subprocess.Popen(['bash', '-c', 'exec -a \"$0\" \"$@\"',\n"
+            "                          '/x/bin/basalt', py, '-c',\n"
+            "                          'import time; time.sleep(600)',\n"
+            "                          srv, '--model', p]) for p in packs]\n"
+            "with open(pidfile, 'w') as f:\n"
+            "    f.write(' '.join(str(k.pid) for k in kids) + '\\n')\n"
+            "time.sleep(600)\n"
+        )
+        p = subprocess.Popen(["bash", "-c", 'exec -a "$0" "$@"', "/x/bin/basalt",
+                              sys.executable, "-c", code, "serve", "--config",
+                              str(config), str(pidfile), *packs],
+                             env={**os.environ, "ENGINE_PYTHON": sys.executable})
+        self.procs.append(p)
+        cmdline = Path(f"/proc/{p.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv0 = cmdline.read_bytes().split(b"\0", 1)[0]
+            except OSError:
+                argv0 = b""
+            if argv0 == b"/x/bin/basalt":
+                break  # exec -a has happened: the name is final
+            if time.monotonic() > deadline:
+                self.fail(f"fake engine server on port {port} never renamed itself")
+            time.sleep(0.05)
+        epids = []
+        deadline = time.monotonic() + 10
+        while True:
+            if pidfile.exists():
+                epids = pidfile.read_text().split()
+                if len(epids) == len(packs):
+                    break
+            if time.monotonic() > deadline:
+                self.fail(f"the engines of the fake server on port {port} never appeared")
+            time.sleep(0.05)
+
+        def kill_engines():
+            for ep in epids:
+                try:
+                    os.kill(int(ep), signal.SIGKILL)
+                except (ProcessLookupError, ValueError):
+                    pass
+
+        self.addCleanup(kill_engines)
+        return p.pid, epids
+
+    def stub_engine_cards(self, pid_card):
+        # nvidia-smi stub: each pid sits on the card its (pid, card) pair
+        # names; every card is listed with its index and a uuid named after it.
+        fmt = "".join(f"%s, GPU-{card}\\n" for card in pid_card.values())
+        gfmt = "".join(f"{card}, GPU-{card}\\n"
+                       for card in sorted({c for c in pid_card.values()}, key=int))
+        smi = self.stub_bin / "nvidia-smi"
+        smi.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            f"  *--query-compute-apps*) printf '{fmt}' {' '.join(pid_card)} ;;\n"
+            f"  *--query-gpu*) printf '{gfmt}' ;;\n"
+            "esac\n"
+            "exit 0\n")
+        smi.chmod(0o755)
+
     def test_ports_ignores_a_pytest_run_under_a_basalt_path(self):
         # The old substring match took the "basalt" of the venv path of a pytest
         # run in the Basalt tree for a server on a random port.
@@ -3354,6 +3430,218 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, out.stdout)
         self.assertTrue(lines[0].endswith(" [DeepSeek-V4.1-Flash.basalt]"), lines[0])
         self.assertLessEqual(len(lines[0]), 150)
+
+    def test_status_engine_line_prefers_the_router_resident_over_the_pack_name(self):
+        # A router starts its engines without --alias, so the label would be the
+        # pack file name from --model. The router answers /v1/cards: the engine
+        # sits on card 0 / card 1, and the single resident of that card (the
+        # loaded model, not the parked hold: ones) names the engine line.
+        class ResidentRouterHandler(BaseHTTPRequestHandler):
+            ROUTER_MODELS = {"data": [
+                {"id": "qwen3.8-flash-next-vision", "status": {"value": "loaded"}},
+                {"id": "qwen4-35b-a3b", "status": {"value": "loaded"}},
+            ]}
+            ROUTER_CARDS = {"cards": [
+                {"card": 0, "residents": ["qwen3.8-flash-next-vision"], "reserved_by": None},
+                {"card": 1, "residents": ["qwen4-35b-a3b"], "reserved_by": None},
+            ]}
+
+            def do_GET(self):
+                body = {"/v1/cards": self.ROUTER_CARDS,
+                        "/v1/models": self.ROUTER_MODELS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), ResidentRouterHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        ppid, epids = self.fake_engine_server(
+            port, self.logs / "basalt-router.json",
+            ["/x/models/Qwen3.8-FN-UD-Q4_K_XL.vision.basalt",
+             "/x/models/Qwen4-35B-A3B-UD-Q8_K_XL-mtp-vision-dflash2.basalt"])
+        self.stub_ss((port, ppid))
+        self.stub_engine_cards({epids[0]: "0", epids[1]: "1"})
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if "--serve" in l]
+        self.assertEqual(len(lines), 2, out.stdout)
+        by_pid = {l.split(None, 1)[0]: l for l in lines}
+        self.assertTrue(
+            by_pid[epids[0]].endswith(" [qwen3.8-flash-next-vision cards 0]"), by_pid[epids[0]])
+        self.assertTrue(
+            by_pid[epids[1]].endswith(" [qwen4-35b-a3b cards 1]"), by_pid[epids[1]])
+
+    def test_status_engine_line_keeps_the_pack_name_for_two_residents_or_a_hold(self):
+        # One card holds two models and another only a parked hold: name -
+        # neither card has a single resident to stand in for the pack file, so
+        # both engines keep the --model file name.
+        class AmbiguousRouterHandler(BaseHTTPRequestHandler):
+            ROUTER_MODELS = {"data": [
+                {"id": "qwen3.8-flash-next-vision", "status": {"value": "loaded"}},
+                {"id": "qwen4-35b-a3b", "status": {"value": "loaded"}},
+            ]}
+            ROUTER_CARDS = {"cards": [
+                {"card": 0, "residents": ["qwen3.8-flash-next-vision", "qwen4-35b-a3b"],
+                 "reserved_by": None},
+                {"card": 1, "residents": ["hold:deepseek-v4.1-flash"], "reserved_by": None},
+            ]}
+
+            def do_GET(self):
+                body = {"/v1/cards": self.ROUTER_CARDS,
+                        "/v1/models": self.ROUTER_MODELS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), AmbiguousRouterHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        ppid, epids = self.fake_engine_server(
+            port, self.logs / "basalt-router.json",
+            ["/x/models/AlphaPack.basalt", "/x/models/GammaPack.basalt"])
+        self.stub_ss((port, ppid))
+        self.stub_engine_cards({epids[0]: "0", epids[1]: "1"})
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if "--serve" in l]
+        self.assertEqual(len(lines), 2, out.stdout)
+        by_pid = {l.split(None, 1)[0]: l for l in lines}
+        self.assertTrue(by_pid[epids[0]].endswith(" [AlphaPack.basalt cards 0]"),
+                        by_pid[epids[0]])
+        self.assertTrue(by_pid[epids[1]].endswith(" [GammaPack.basalt cards 1]"),
+                        by_pid[epids[1]])
+
+    def test_status_non_router_engine_after_a_router_keeps_the_pack_name(self):
+        # Two ports in one run: a router first, then a single-model Basalt
+        # server that answers /v1/cards too but is not a router (no
+        # basalt-router.json, one id from /v1/models). The second port must not
+        # see the router's cards answer: its engine keeps the pack file name.
+        class RouterHandler(BaseHTTPRequestHandler):
+            ROUTER_MODELS = {"data": [
+                {"id": "alpha-model", "status": {"value": "loaded"}},
+                {"id": "beta-model", "status": {"value": "loaded"}},
+            ]}
+            ROUTER_CARDS = {"cards": [
+                {"card": 0, "residents": ["alpha-router"], "reserved_by": None},
+                {"card": 1, "residents": ["beta-router"], "reserved_by": None},
+            ]}
+
+            def do_GET(self):
+                body = {"/v1/cards": self.ROUTER_CARDS,
+                        "/v1/models": self.ROUTER_MODELS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        class SoloHandler(BaseHTTPRequestHandler):
+            SOLO_MODELS = {"data": [{"id": "solo-model", "status": {"value": "loaded"}}]}
+            SOLO_CARDS = {"cards": [{"card": 0, "residents": ["solo-resident"],
+                                     "reserved_by": None}]}
+
+            def do_GET(self):
+                body = {"/v1/cards": self.SOLO_CARDS,
+                        "/v1/models": self.SOLO_MODELS}.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        # find_servers sorts the ports: bind both at once so the router gets
+        # the lower one and is answered first in the run.
+        s1, s2 = socket.socket(), socket.socket()
+        try:
+            s1.bind(("127.0.0.1", 0))
+            p_router = s1.getsockname()[1]
+            s2.bind(("127.0.0.1", 0))
+            p_solo = s2.getsockname()[1]
+        finally:
+            s1.close()
+            s2.close()
+        if p_solo < p_router:
+            p_router, p_solo = p_solo, p_router
+        router_server = HTTPServer(("127.0.0.1", p_router), RouterHandler)
+        solo_server = HTTPServer(("127.0.0.1", p_solo), SoloHandler)
+        for srv in (router_server, solo_server):
+            threading.Thread(target=srv.serve_forever,
+                             kwargs={"poll_interval": 0.01}, daemon=True).start()
+            self.addCleanup(srv.shutdown)
+            self.addCleanup(srv.server_close)
+        rpid, repids = self.fake_engine_server(
+            p_router, self.logs / "basalt-router.json", ["/x/models/RouterPack.basalt"])
+        spid, sepids = self.fake_engine_server(
+            p_solo, self.logs / "basalt-qwen.json", ["/x/models/SoloPack.basalt"])
+        self.stub_ss((p_router, rpid), (p_solo, spid))
+        self.stub_engine_cards({repids[0]: "0", sepids[0]: "1"})
+        out = subprocess.run(
+            [str(self.bin / "llm-serve"), "--status"],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                 "HOME": str(self.tmp / "home"),
+                 "LOG_DIR": str(self.logs)})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        lines = [l for l in out.stdout.splitlines() if "--serve" in l]
+        self.assertEqual(len(lines), 2, out.stdout)
+        by_pid = {l.split(None, 1)[0]: l for l in lines}
+        self.assertTrue(by_pid[repids[0]].endswith(" [alpha-router cards 0]"),
+                        by_pid[repids[0]])
+        self.assertTrue(by_pid[sepids[0]].endswith(" [SoloPack.basalt cards 1]"),
+                        by_pid[sepids[0]])
+
+    def test_status_engine_line_with_a_long_label_cuts_at_a_fixed_width(self):
+        # A 200-char label used to make the cut offset 150 - len(label)
+        # negative: the command part now keeps one fixed width - the first 110
+        # characters of the line - and the label itself is never cut.
+        alias = "L" * 200
+        port = free_port()
+        pid = self.fake_listener(port, "/x/bin/basalt",
+                                 "--serve", "--model", "/x/models/LongPack.basalt",
+                                 "--alias", alias)
+        out = self.run_status(port)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("bash:", out.stderr)
+        lines = [l for l in out.stdout.splitlines() if "--serve" in l]
+        self.assertEqual(len(lines), 1, out.stdout)
+        self.assertEqual(lines[0][110:], f" [{alias}]")
 
     def test_proc_cmdline_is_silent_and_keeps_the_status(self):
         # A process that exits between listing and reading its cmdline: the

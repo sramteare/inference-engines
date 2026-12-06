@@ -592,7 +592,7 @@ EOF
     local i engine elabel profile model alias models_json listed active_model cards_json
     for i in "${!TARGETS[@]}"; do
       cmd="${CMDS[$i]}"
-      engine="auto"; elabel="unknown"; profile="-"
+      engine="auto"; elabel="unknown"; profile="-"; cards_json=""
       case "$cmd" in
         *llama-server*) engine="llamacpp"; elabel="llama.cpp" ;;
         *maya.py*) engine="maya"; elabel="Maya"; profile="deepseek-maya" ;;
@@ -634,6 +634,8 @@ EOF
               | reduce .[] as $m ([]; if index($m) then . else . + [$m] end)
               | if length == 0 then "-" else join(" + ") end' 2>/dev/null || true)"
             [[ -n "$model" ]] || model="-"
+          else
+            cards_json=""
           fi
         fi
       fi
@@ -658,13 +660,26 @@ EOF
         | while IFS= read -r line; do
             parts=""
             if [[ "$line" == *basalt*--serve* ]]; then
+              read -r epid _ <<< "$line"
+              ecards="${engine_cards[$epid]:-}"
               ealias="$(printf '%s' "$line" | grep -oE -- '--alias [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
+              if [[ -z "$ealias" && -n "$cards_json" && -n "$ecards" ]]; then
+                ealias="$(printf '%s' "$cards_json" | jq -r --arg ecards "$ecards" '
+                  ($ecards | split(",")) as $want
+                  | [ .cards[]?
+                      | select(.card != null)
+                      | (.card | tostring) as $c
+                      | select($want | index($c))
+                      | .residents[]?
+                      | select(type == "string")
+                      | select(startswith("hold:") | not) ]
+                  | unique
+                  | if length == 1 then .[0] else empty end' 2>/dev/null || true)"
+              fi
               if [[ -z "$ealias" ]]; then
                 ealias="$(printf '%s' "$line" | grep -oE -- '--model [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
                 ealias="${ealias##*/}"
               fi
-              read -r epid _ <<< "$line"
-              ecards="${engine_cards[$epid]:-}"
               emode="$(printf '%s' "$line" | grep -oE -- '--gpu-mode [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
               if [[ -n "$ealias" ]]; then parts="$ealias"; fi
               if [[ -n "$ecards" ]]; then parts="${parts:+$parts }cards $ecards"; fi
@@ -672,7 +687,7 @@ EOF
             fi
             if [[ -n "$parts" ]]; then
               parts=" [$parts]"
-              printf '%s%s\n' "${line:0:$(( 150 - ${#parts} ))}" "$parts"
+              printf '%s%s\n' "${line:0:110}" "$parts"
             else
               printf '%s\n' "${line:0:150}"
             fi
