@@ -1453,6 +1453,8 @@ def render():
             p_avg = TOT["pre_show"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
             g_avg = TOT["gen_show"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
             a_lab = "avg"
+            if foreign:   # TOT measures the unqualified /metrics' records, another model's here: no avg
+                p_avg = g_avg = None
         pre = "Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
         p_tok = fm.get('prompt_tokens_total')
         p_cached = fm.get('prompt_tokens_cached_total')

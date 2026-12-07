@@ -3721,6 +3721,40 @@ class LlmStatsResidentMetricsTest(unittest.TestCase):
         self.assertNotIn("999 tok", out)
         self.assertNotIn("777 out", out)                             # its record pairs with no row
 
+    def test_two_live_frames_of_a_foreign_corrected_view_keep_the_avgs_dashed(self):
+        # review finding 8: two live frames (not --once) of the corrected view labelled
+        # qwen3.8-flash-next, whose /metrics?model= answers 500 (the bodies do not carry it) while
+        # the unqualified /metrics is qwen4-35b-a3b's block, another model's. total_sample() fills
+        # TOT from the unqualified /metrics' records every frame, and between the frames a qwen4
+        # record arrives (its time after the first frame's start): the avgs it measures are another
+        # model's, so both lines keep their avgs dashed rather than showing them
+        label = "qwen3.8-flash-next"
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                     "residents": [label]}]},
+            "/metrics": {"engine": {"model": self.QWEN},
+                         "live": {"state": "idle", "slots": {"active": 0}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/slots": [self.row(label, [0], 262144)],
+        }
+        mod = self.load("llm_stats_corrected_foreign_avg", bodies)
+        clock = TotalClock()
+        mod.time = clock   # render()'s and total_sample()'s clock: the test says when a frame happens
+        mod.render()   # frame 1: the view starts here, TOT's t0 is this frame's wall
+        t0 = mod.TOT["t0"]
+        self.assertEqual(t0, clock.wall)
+        clock.t += 1.0
+        clock.wall += 1.0
+        bodies["/metrics"]["requests"] = [   # a qwen4 record lands between the two frames
+            {"slot": 0, "time": t0 + 0.5, "ttft_s": 0.0, "duration_s": 2.0, "output_tokens": 500,
+             "prompt_ms": 1000.0, "prompt_tokens": 500, "reused": 0}]
+        out = mod.render()   # frame 2: the record has been measured into TOT
+        self.assertGreater(mod.TOT["pre_s"], 0.0)   # the record was measured: the dashes below are
+        self.assertGreaterEqual(mod.TOT["gen_s"], 1.0)   # the fix hiding another model's avgs, not nothing measured
+        self.assertIn("avg        - tok/s", rate_line(out, "Prefill"))
+        self.assertIn("avg        - tok/s", rate_line(out, "Generate"))
+
     def test_a_multi_view_whose_labelled_model_has_no_block_of_its_own_shows_no_figures_of_the_default(self):
         # names[0]'s /metrics?model= fails (the bodies do not carry it, like a 500) and the unqualified
         # /metrics is the router default Z's, another model's: the Live line, the Load line, the
