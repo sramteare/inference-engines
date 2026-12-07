@@ -4,7 +4,7 @@ set -euo pipefail
 
 # Process helpers shared by --stop, --status and the launch path.
 proc_cmdline() {  # $1 pid -> space-joined cmdline
-  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null
+  { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null
 }
 is_our_cmd() {  # $1 pid -> 0 if its cmdline is one of our server binaries
   local c
@@ -556,10 +556,43 @@ EOF
       return 0
     fi
 
-    local i engine elabel profile model alias models_json listed active_model
+    # Basalt starts each engine with CUDA_VISIBLE_DEVICES set, so an engine's
+    # --gpu indexes the cards visible to it, not the real ones: the real cards
+    # come from nvidia-smi, mapping each pid to the sorted card indices its
+    # GPU uuids belong to. Built once per --status run; empty when nvidia-smi
+    # is missing or names no card for a pid.
+    local -A engine_cards=()
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      local -A uuid_index=()
+      local -a gpu_pairs=()
+      local idx uuid pid
+      while IFS=',' read -r idx uuid; do
+        idx="${idx//[[:space:]]/}"; uuid="${uuid//[[:space:]]/}"
+        if [[ "$idx" =~ ^[0-9]+$ && -n "$uuid" ]]; then
+          uuid_index["$uuid"]="$idx"
+        fi
+      done < <(nvsmi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null || true)
+      while IFS=',' read -r pid uuid; do
+        pid="${pid//[[:space:]]/}"; uuid="${uuid//[[:space:]]/}"
+        if [[ "$pid" =~ ^[0-9]+$ && -n "${uuid_index[$uuid]:-}" ]]; then
+          gpu_pairs+=("$pid ${uuid_index[$uuid]}")
+        fi
+      done < <(nvsmi --query-compute-apps=pid,gpu_uuid --format=csv,noheader 2>/dev/null || true)
+      if (( ${#gpu_pairs[@]} > 0 )); then
+        while read -r pid idx; do
+          if [[ -n "${engine_cards[$pid]:-}" ]]; then
+            engine_cards[$pid]+=",$idx"
+          else
+            engine_cards[$pid]="$idx"
+          fi
+        done < <(printf '%s\n' "${gpu_pairs[@]}" | sort -k1,1n -k2,2n -u)
+      fi
+    fi
+
+    local i engine elabel profile model alias models_json listed active_model cards_json
     for i in "${!TARGETS[@]}"; do
       cmd="${CMDS[$i]}"
-      engine="auto"; elabel="unknown"; profile="-"
+      engine="auto"; elabel="unknown"; profile="-"; cards_json=""
       case "$cmd" in
         *llama-server*) engine="llamacpp"; elabel="llama.cpp" ;;
         *maya.py*) engine="maya"; elabel="Maya"; profile="deepseek-maya" ;;
@@ -586,6 +619,25 @@ EOF
             model="$active_model"
           fi
         fi
+        # A single-model Basalt server answers /v1/cards too (it wraps its one
+        # model in a router internally), so the residents only stand for the
+        # loaded models of an actual router: basalt-router.json on the command
+        # line, or more than one id from /v1/models. Any other server keeps the
+        # profile and model the answers above give it.
+        if [[ "$cmd" == *basalt-router.json* ]] \
+          || { [[ "$listed" =~ ^[0-9]+$ ]] && (( listed > 1 )); }; then
+          cards_json="$(curl -s -m 2 "http://127.0.0.1:${PORTS[$i]}/v1/cards" || true)"
+          if printf '%s' "$cards_json" | jq -e '.cards | type == "array"' >/dev/null 2>&1; then
+            profile="router"
+            model="$(printf '%s' "$cards_json" | jq -r '
+              [ .cards[]?.residents[]? | select(type == "string") | select(startswith("hold:") | not) ]
+              | reduce .[] as $m ([]; if index($m) then . else . + [$m] end)
+              | if length == 0 then "-" else join(" + ") end' 2>/dev/null || true)"
+            [[ -n "$model" ]] || model="-"
+          else
+            cards_json=""
+          fi
+        fi
       fi
       alias="$(printf '%s' "$cmd" | grep -oE -- '--alias [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
       [[ -n "$model" ]] || model="$alias"
@@ -604,7 +656,42 @@ EOF
       fi
       [[ -n "$model" ]] || model="-"
       echo "== port ${PORTS[$i]} | engine $elabel | profile $profile | model $model"
-      ps -o pid,etime,%cpu,%mem,rss,cmd -p "$(group_pids "${TARGETS[$i]}")" 2>/dev/null | cut -c1-150 || true
+      ps -o pid,etime,%cpu,%mem,rss,cmd -p "$(group_pids "${TARGETS[$i]}")" 2>/dev/null \
+        | while IFS= read -r line; do
+            parts=""
+            if [[ "$line" == *basalt*--serve* ]]; then
+              read -r epid _ <<< "$line"
+              ecards="${engine_cards[$epid]:-}"
+              ealias="$(printf '%s' "$line" | grep -oE -- '--alias [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
+              if [[ -z "$ealias" && -n "$cards_json" && -n "$ecards" ]]; then
+                ealias="$(printf '%s' "$cards_json" | jq -r --arg ecards "$ecards" '
+                  ($ecards | split(",")) as $want
+                  | [ .cards[]?
+                      | select(.card != null)
+                      | (.card | tostring) as $c
+                      | select($want | index($c))
+                      | .residents[]?
+                      | select(type == "string")
+                      | select(startswith("hold:") | not) ]
+                  | unique
+                  | if length == 1 then .[0] else empty end' 2>/dev/null || true)"
+              fi
+              if [[ -z "$ealias" ]]; then
+                ealias="$(printf '%s' "$line" | grep -oE -- '--model [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
+                ealias="${ealias##*/}"
+              fi
+              emode="$(printf '%s' "$line" | grep -oE -- '--gpu-mode [^ ]+' | head -n1 | cut -d' ' -f2 || true)"
+              if [[ -n "$ealias" ]]; then parts="$ealias"; fi
+              if [[ -n "$ecards" ]]; then parts="${parts:+$parts }cards $ecards"; fi
+              if [[ -n "$emode" ]]; then parts="${parts:+$parts }mode $emode"; fi
+            fi
+            if [[ -n "$parts" ]]; then
+              parts=" [$parts]"
+              printf '%s%s\n' "${line:0:110}" "$parts"
+            else
+              printf '%s\n' "${line:0:150}"
+            fi
+          done || true
       "$ENGINES/bin/llm-stats" --port "${PORTS[$i]}" --host 127.0.0.1 --engine "$engine" --once "${REST[@]}" || true
       echo
     done

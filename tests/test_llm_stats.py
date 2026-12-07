@@ -1253,12 +1253,16 @@ class LlmStatsRouterPropsFallbackTest(unittest.TestCase):
     def test_non_dict_entry_keeps_a_usable_model_and_ctx(self):
         models = {"data": ["x", {"id": "q", "meta": {"n_ctx": 5}}]}
         props = {"model_alias": "q", "default_generation_settings": {"n_ctx": 7}}
-        self.assertEqual(self.server_info(models, props), ("q", 5))   # the dict entry names it, /props backs it up
+        got = self.server_info(models, props)
+        self.assertEqual(got[:2], ("q", 5))   # the dict entry names it, /props backs it up
+        self.assertEqual(got[2], [{"id": "q", "meta": {"n_ctx": 5}}])   # the entries go out too
 
     def test_dict_data_keeps_a_usable_model_and_ctx(self):
         models = {"data": {"a": 1}}
         props = {"model_alias": "q", "default_generation_settings": {"n_ctx": 7}}
-        self.assertEqual(self.server_info(models, props), ("q", 7))   # no usable list: model and ctx from /props
+        got = self.server_info(models, props)
+        self.assertEqual(got[:2], ("q", 7))   # no usable list: model and ctx from /props
+        self.assertEqual(got[2], [])
 
 
 class LlmStatsBasaltLiveTest(unittest.TestCase):
@@ -2549,6 +2553,1255 @@ class LlmStatsPoolTest(unittest.TestCase):
         self.assertNotIn("gpu-mode", out.splitlines()[1])
         self.assert_slot_prefixes(out, ["Slot 0 GPU 0  ", "Slot 1 GPU 0  ",
                                         "Slot 2 GPU 1  ", "Slot 3 GPU 1  "])
+
+
+ONE_MODEL_FRAME = (
+    'Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 131072\n'
+    '\n'
+    '------------------------------------------------------------------------\n'
+    'Load       processing: -   queued: -\n'
+    'Live       -\n'
+    'Prefill    last        - tok/s   avg/req        - tok/s   (0 tok, 0 cached)\n'
+    'Generate   last        - tok/s   avg/req        - tok/s   (0 tok)\n'
+    'Draft (last req) accepted -/-\n'
+    'Slot 0        decode    4.1k/131k [----------------]    88.4 tok/s   512 tok\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 1        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'GPU n/a\n'
+    '------------------------------------------------------------------------\n'
+    'last = most recent request, avg/req = per request since start. Ctrl+C to exit.\n'
+)
+NO_MODEL_FRAME = (
+    'Basalt @ http://127.0.0.1:{port}   model: basalt-test   ctx: 131072\n'
+    '\n'
+    '------------------------------------------------------------------------\n'
+    'Load       processing: -   queued: -\n'
+    'Live       -\n'
+    'Prefill    last        - tok/s   avg/req        - tok/s   (0 tok, 0 cached)\n'
+    'Generate   last        - tok/s   avg/req        - tok/s   (0 tok)\n'
+    'Draft (last req) accepted -/-\n'
+    'Slot 0        decode    4.1k/131k [----------------]    88.4 tok/s   512 tok\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 1        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 2        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 3        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 0        prefill   1.0k/131k [----------------]  read   1.0k/  4.1k\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'Slot 1        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft     -     - out      - tok/s  acc   -\n'
+    'GPU n/a\n'
+    '------------------------------------------------------------------------\n'
+    'last = most recent request, avg/req = per request since start. Ctrl+C to exit.\n'
+)
+
+
+class ResidentBasaltServer(HTTPServer):
+    slots = []           # the /slots rows the test sets
+    engine = {}          # the /metrics engine block the test sets; its "model" names whose records are listed
+    requests = []        # the /metrics finished-request records the test sets
+
+
+class ResidentBasaltHandler(StubHandler):
+    # a Basalt stub whose /slots rows tag the resident that owns each and the cards it sits on, the way a
+    # router started with co-resident answers: every loaded model's rows, and row ids that repeat across them
+    def do_GET(self):
+        self.respond({
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": {"data": [{"id": "basalt-test", "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": self.server.engine, "live": {}, "requests": self.server.requests,
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        })
+
+
+class LlmStatsResidentTest(unittest.TestCase):
+    """A Basalt router with co-resident loads several models at once, so its /slots tags every row with the
+    "resident" that owns it: the slot section is then drawn once per resident, each under a short sub-header
+    of its own, and the header names every resident. One resident, or rows tagged with none (an older
+    Basalt, co-resident off), keeps today's single section byte for byte."""
+    QWEN = "qwen4-35b-a3b"
+    DEEPSEEK = "deepseek-v4.1-flash"
+    QWEN_HDR = "qwen4-35b-a3b  card 0  processing 1/4"
+    DEEPSEEK_HDR = "deepseek-v4.1-flash  card 1  processing 1/2"
+    DASH_DETAIL = "        last      - in      - cached  ttft     -     - out      - tok/s  acc   -"
+
+    @staticmethod
+    def row(sid, resident, cards, busy=False, **extra):
+        r = {"id": sid, "resident": resident, "cards": cards, "n_ctx": 131072, "is_processing": busy,
+             "ctx_used": 0}
+        r.update(extra)
+        return r
+
+    @staticmethod
+    def resident_rows():
+        """Two co-resident models: qwen on card 0 with one slot decoding, deepseek on card 1 with one slot
+        reading its prompt. Both count their slots from 0, so the row ids repeat across the two residents."""
+        return [LlmStatsResidentTest.row(0, LlmStatsResidentTest.QWEN, [0], True, state="decoding",
+                                         ctx_used=4096, generated=512, tok_s=88.4, max_tokens=2048),
+                *[LlmStatsResidentTest.row(i, LlmStatsResidentTest.QWEN, [0]) for i in (1, 2, 3)],
+                LlmStatsResidentTest.row(0, LlmStatsResidentTest.DEEPSEEK, [1], True, state="prefill",
+                                         ctx_used=1024, prefill_done=1024, prompt_tokens=4096, generated=0),
+                LlmStatsResidentTest.row(1, LlmStatsResidentTest.DEEPSEEK, [1])]
+
+    @staticmethod
+    def one_model_rows():
+        """One model's rows, tagged and carded like a co-resident router's: still a single section."""
+        return [LlmStatsResidentTest.row(0, LlmStatsResidentTest.QWEN, [0], True, state="decoding",
+                                         ctx_used=4096, generated=512, tok_s=88.4, max_tokens=2048),
+                LlmStatsResidentTest.row(1, LlmStatsResidentTest.QWEN, [0])]
+
+    def run_dash(self, slots):
+        server = ResidentBasaltServer(("127.0.0.1", 0), ResidentBasaltHandler)
+        server.slots = slots
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return server.server_address[1], out.stdout
+
+    def load_mod(self, name):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        return mod
+
+    def load_mod_at(self, name, slots, engine=None, records=None):
+        """The module in-process against a resident stub serving these /slots rows, this /metrics engine
+        block and these finished records. The stub stays reachable, so a test can change it between frames
+        and render again."""
+        server = ResidentBasaltServer(("127.0.0.1", 0), ResidentBasaltHandler)
+        server.slots = slots
+        server.engine = engine if engine is not None else {}
+        server.requests = records if records is not None else []
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod(name)
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(server.server_address[1])]))
+        return mod, server
+
+    def test_two_models_each_get_their_own_section(self):
+        _, out = self.run_dash(self.resident_rows())
+        lines = out.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        q, d = lines.index(self.QWEN_HDR), lines.index(self.DEEPSEEK_HDR)
+        self.assertLess(q, d, out)   # the residents come in the order /slots names them
+        qwen, deep = lines[q + 1:d], lines[d + 1:lines.index("-" * 72, d)]
+        self.assertEqual(len([ln for ln in qwen if ln.startswith("Slot ")]), 4, out)
+        self.assertEqual(len([ln for ln in deep if ln.startswith("Slot ")]), 2, out)
+        self.assertIn("decode", next(ln for ln in qwen if ln.startswith("Slot 0 ")), out)
+        self.assertIn("88.4 tok/s", out)
+        self.assertIn("prefill", next(ln for ln in deep if ln.startswith("Slot 0 ")), out)
+        self.assertIn("read", next(ln for ln in deep if ln.startswith("Slot 0 ")), out)
+
+    def test_header_names_every_resident_model(self):
+        port, out = self.run_dash(self.resident_rows())
+        # deepseek does not fit beside qwen in the header's room: it is counted, not cut mid-name
+        self.assertEqual(out.splitlines()[0],
+                         f"Basalt @ http://127.0.0.1:{port}   model: {self.QWEN} +1   ctx: 131072")
+
+    def test_one_named_model_keeps_today_s_frame(self):
+        port, out = self.run_dash(self.one_model_rows())
+        self.assertEqual(out, ONE_MODEL_FRAME.replace("{port}", str(port)))
+
+    def test_rows_that_name_no_model_keep_today_s_frame(self):
+        # older Basalt's rows: "model" is the request running in the slot (null when idle) and there is no
+        # "resident" tag: grouping must not read "model", or today's single section would split
+        rows = []
+        for r in self.resident_rows():
+            old = {k: v for k, v in r.items() if k != "resident"}
+            old["model"] = r["resident"] if r["is_processing"] else None
+            rows.append(old)
+        port, out = self.run_dash(rows)   # the cards stay: tagging no resident is what keeps one section
+        self.assertEqual(out, NO_MODEL_FRAME.replace("{port}", str(port)))
+
+    def test_model_groups_splits_the_rows_by_resident(self):
+        mod = self.load_mod("llm_stats_resident_groups")
+        rows = [{"id": 0, "resident": "a"}, {"id": 0, "resident": "b"}, {"id": 1, "resident": "a"}, {},
+                {"id": 2, "resident": ""}]
+        self.assertEqual(mod.model_groups(rows), [("a", [rows[0], rows[2]]), ("b", [rows[1]]),
+                                                  (None, [rows[3], rows[4]])])
+        self.assertEqual(mod.model_groups([{"id": 0}]), [(None, [{"id": 0}])])   # an older Basalt: one group
+        self.assertEqual(mod.model_groups(None), [])
+        mixed = [None, {"id": 0, "resident": "a"}]   # a row that is not a dict names no resident, stays a row
+        self.assertEqual(mod.model_groups(mixed), [(None, [mixed[0]]), ("a", [mixed[1]])])
+        # the row's "model" field is the request running in it, not its owner: it never groups
+        running = [{"id": 0, "resident": "a", "model": "b"}, {"id": 1, "model": "a"}]
+        self.assertEqual(mod.model_groups(running), [("a", [running[0]]), (None, [running[1]])])
+
+    def test_model_header_names_the_cards_and_the_busy_slots(self):
+        mod = self.load_mod("llm_stats_resident_header")
+        rows = [{"cards": [0], "is_processing": True}, {"cards": [0]}, {"cards": [1]}]
+        self.assertEqual(mod.model_header(self.QWEN, rows), f"{self.QWEN}  pool 0,1  processing 1/3")
+        self.assertEqual(mod.model_header(self.QWEN, [{"is_processing": True}]),
+                         f"{self.QWEN}  processing 1/1")   # no cards named: no cards column
+        wide = mod.model_header("m" * 70, [{"cards": list(range(20)), "is_processing": True}])
+        self.assertLessEqual(len(wide), 80)   # the name keeps 8 columns, the counts keep theirs, the cards cut
+        self.assertTrue(wide.startswith("mmmmmmm~"), wide)
+        self.assertTrue(wide.endswith("processing 1/1"), wide)
+        self.assertIn("split 0,", wide, wide)   # the first cards stay, the rest counts as "+2"
+        self.assertIn("+2", wide, wide)
+
+    def test_model_header_cuts_a_long_cards_list(self):
+        # 40 cards do not fit beside the name: the cards part cuts to first cards and "+N", the counts stay
+        mod = self.load_mod("llm_stats_resident_cards40")
+        head = mod.model_header(self.QWEN, [{"cards": list(range(40)), "is_processing": True}])
+        self.assertLessEqual(len(head), 80)
+        self.assertIn("processing 1/1", head)
+        self.assertTrue(head.endswith("processing 1/1"), head)   # the counts always show
+        self.assertTrue(head.startswith(self.QWEN[:7] + "~"), head)   # the name keeps 8 columns, cut
+        self.assertIn("+22", head, head)   # the 22 cards that did not fit stay counted
+
+    def test_unusable_cards_value_never_crashes_a_frame(self):
+        # a "cards" that is not a list of ints is unknown: no crash, no cards part, sane sub-headers
+        mod = self.load_mod("llm_stats_resident_badcards")
+        for bad in (True, 5, "0,1", [0, "x"], [], None):
+            self.assertEqual(mod.model_header(self.QWEN, [{"cards": bad, "is_processing": True}]),
+                             f"{self.QWEN}  processing 1/1", repr(bad))
+        rows = [LlmStatsResidentTest.row(0, self.QWEN, True, True, state="decoding"),
+                LlmStatsResidentTest.row(1, self.QWEN, 5),
+                LlmStatsResidentTest.row(0, self.DEEPSEEK, "0,1"),
+                LlmStatsResidentTest.row(1, self.DEEPSEEK, [0, "x"])]
+        _, out = self.run_dash(rows)
+        lines = out.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertIn("qwen4-35b-a3b  processing 1/2", lines)
+        self.assertIn("deepseek-v4.1-flash  processing 0/2", lines)
+
+    def test_join_names_shortens_a_long_model_list(self):
+        mod = self.load_mod("llm_stats_resident_names")
+        names = [self.QWEN, self.DEEPSEEK, "mistral-large-2"]
+        self.assertEqual(mod.join_names(names, 60), " + ".join(names))
+        self.assertEqual(mod.join_names(names, 30), f"{self.QWEN} +2")
+        self.assertEqual(mod.join_names(names, 16), f"{self.QWEN} +2")
+        self.assertEqual(mod.join_names(["a-long-name"], 5), "a-lo~")   # one name too long: cut, not dropped
+        self.assertEqual(mod.join_names([], 20), "")
+
+    def test_join_names_keeps_the_count_when_the_first_name_gives_way(self):
+        # the first name fits the room, but the count beside it does not: the name is cut to keep "+N"
+        mod = self.load_mod("llm_stats_resident_count")
+        out = mod.join_names(["a" * 24, "b"], 25)
+        self.assertTrue(out.endswith(" +1"), out)
+        self.assertLessEqual(len(out), 25)
+
+    def test_finished_records_stay_with_their_own_resident(self):
+        """Basalt's /metrics lists one model's finished requests and its records carry no model: with two
+        residents whose row ids repeat, only the resident the /metrics names may show them; the other
+        resident's same-id slot keeps the all-dash line. The record then drops out of /metrics: the row
+        that held it still shows it, the other row stays all-dash."""
+        rec = {"slot": 0, "time": 900.0, "ttft_s": 0.25, "duration_s": 2.0, "output_tokens": 512}
+        mod, server = self.load_mod_at("llm_stats_resident_records", self.resident_rows(),
+                                       {"model": self.DEEPSEEK}, [rec])
+        for frame in (1, 2):
+            if frame == 2:
+                server.requests = []   # the record drops out of /metrics: the holding row still shows it
+            lines = mod.render().splitlines()
+            out = "\n".join(lines)
+            for ln in lines:
+                self.assertLessEqual(len(ln), 80, ln)
+            q, d = lines.index(self.QWEN_HDR), lines.index(self.DEEPSEEK_HDR)
+            self.assertTrue(lines[d + 1].startswith("Slot 0 "), out)
+            self.assertTrue(lines[q + 1].startswith("Slot 0 "), out)
+            self.assertIn("512 out", lines[d + 2], out)   # deepseek's slot 0 shows it, listed or held
+            self.assertEqual(lines[q + 2], self.DASH_DETAIL, out)   # qwen's slot 0 never shows it
+
+    def test_replica_records_stay_on_the_first_listed_replica(self):
+        """A pooled model's replicas share the resident and number their rows from 0 each, and /metrics
+        reports the first-listed replica: a record matched by its slot number shows on that replica's row
+        only, never on another replica's same-id row."""
+        rows = [{"id": 0, "resident": self.QWEN, "cards": [0], "n_ctx": 131072, "is_processing": False,
+                 "ctx_used": 0},
+                {"id": 0, "resident": self.QWEN, "cards": [1], "n_ctx": 131072, "is_processing": False,
+                 "ctx_used": 0}]
+        rec = {"slot": 0, "time": 900.0, "ttft_s": 0.25, "duration_s": 2.0, "output_tokens": 512}
+        mod, _ = self.load_mod_at("llm_stats_resident_replica", rows, {"model": self.QWEN}, [rec])
+        lines = mod.render().splitlines()
+        out = "\n".join(lines)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        slots0 = [i for i, ln in enumerate(lines) if ln.startswith("Slot 0 ")]
+        self.assertEqual(len(slots0), 2, out)   # both replicas list a Slot 0
+        self.assertIn("512 out", lines[slots0[0] + 1], out)   # the first-listed replica (cards [0]) shows it
+        self.assertEqual(lines[slots0[1] + 1], self.DASH_DETAIL, out)   # the cards [1] replica stays blank
+
+    def test_start_time_match_names_the_exact_replica(self):
+        """A record whose start time was seen on a busy row belongs to that exact row even when it is not
+        the first-listed replica: Basalt's own "slot" field only names the lowest free index."""
+        rows = [{"id": 0, "resident": self.QWEN, "cards": [0], "n_ctx": 131072, "is_processing": False,
+                 "ctx_used": 0},
+                {"id": 0, "resident": self.QWEN, "cards": [1], "n_ctx": 131072, "is_processing": True,
+                 "state": "decoding", "started": 1234.5, "generated": 100, "ctx_used": 512}]
+        rec = {"slot": 9, "time": 1234.5, "ttft_s": 0.25, "duration_s": 2.0, "output_tokens": 77}
+        mod, _ = self.load_mod_at("llm_stats_resident_started", rows, {"model": self.QWEN}, [rec])
+        lines = mod.render().splitlines()
+        out = "\n".join(lines)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        slots0 = [i for i, ln in enumerate(lines) if ln.startswith("Slot 0 ")]
+        self.assertEqual(len(slots0), 2, out)
+        self.assertEqual(lines[slots0[0] + 1], self.DASH_DETAIL, out)   # the idle replica never shows it
+        self.assertIn("77 out", lines[slots0[1] + 1], out)   # the row whose "started" the record carries
+
+    def test_null_card_replicas_share_one_record(self):
+        """Replicas whose "cards" is null or unusable share the row key (resident, None, id): a record
+        matched by its slot number shows on the FIRST row of that key only, the later rows stay all-dash."""
+        rows = [{"id": 0, "resident": self.QWEN, "cards": None, "n_ctx": 131072, "is_processing": False,
+                 "ctx_used": 0},
+                {"id": 0, "resident": self.QWEN, "cards": None, "n_ctx": 131072, "is_processing": False,
+                 "ctx_used": 0}]
+        rec = {"slot": 0, "time": 900.0, "ttft_s": 0.25, "duration_s": 2.0, "output_tokens": 512}
+        mod, _ = self.load_mod_at("llm_stats_resident_nullcards", rows, {"model": self.QWEN}, [rec])
+        lines = mod.render().splitlines()
+        out = "\n".join(lines)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        slots0 = [i for i, ln in enumerate(lines) if ln.startswith("Slot 0 ")]
+        self.assertEqual(len(slots0), 2, out)
+        self.assertIn("512 out", lines[slots0[0] + 1], out)   # the first row of the key takes the record
+        self.assertEqual(lines[slots0[1] + 1], self.DASH_DETAIL, out)   # the later row stays blank
+
+    def test_long_base_still_names_the_first_resident(self):
+        """A long BASE can leave the header no room for names: the old header always printed the model, so
+        the first resident's name still prints, cut only by the frame's final 80-column cut."""
+        server = ResidentBasaltServer(("127.0.0.1", 0), ResidentBasaltHandler)
+        server.slots = self.resident_rows()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        mod = self.load_mod("llm_stats_resident_long_base")
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", str(server.server_address[1])]))
+        stub_base = mod.BASE
+        long_base = "http://" + "h" * 43 + ":80"   # 53 columns: the header's room for names is <= 0
+        real_get = mod.get
+
+        def fetch(path, as_json=True, timeout=2):   # the stub stays the server behind the long BASE
+            mod.BASE = stub_base
+            try:
+                return real_get(path, as_json=as_json, timeout=timeout)
+            finally:
+                mod.BASE = long_base
+
+        mod.get = fetch
+        mod.BASE = long_base
+        head = mod.render().splitlines()[0]
+        self.assertLessEqual(len(head), 80)
+        head_pre = f"Basalt @ {long_base}   model: "
+        self.assertTrue(head.startswith(head_pre), head)
+        shown = head[len(head_pre):]   # the name, as the frame's final cut left it
+        self.assertTrue(shown == self.QWEN or (shown.endswith("~") and self.QWEN.startswith(shown[:-1])),
+                        head)
+
+
+class LlmStatsResidentGpuTest(unittest.TestCase):
+    """A co-resident row's GPU label: the header model's --gpu list maps the header model's own card
+    numbers, but a row that names its cards is labelled with those cards -- another resident's rows do not
+    sit on the header model's GPUs. The stub ss and fake /proc machinery are LlmStatsGpuTest's methods by
+    reference, not by subclassing: its tests must not run a second time."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+
+    def cmdline(self, pid, argv):
+        """Write the pid's cmdline in the fake /proc: argv NUL-joined, as the kernel writes it."""
+        (self.proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+    def test_row_cards_label_the_slot_beside_the_header_gpu_list(self):
+        # the header model runs --gpu 0,1: its own rows keep today's mapping, but a deepseek row that names
+        # its cards is labelled with them, not with an index into the header model's --gpu list
+        rows = [{"id": 0, "resident": "qwen4-35b-a3b", "cards": [0], "card": 0, "n_ctx": 131072,
+                 "is_processing": True, "state": "decoding", "ctx_used": 4096, "generated": 512,
+                 "tok_s": 88.4},
+                {"id": 1, "resident": "qwen4-35b-a3b", "cards": [1], "card": 1, "n_ctx": 131072,
+                 "is_processing": False, "ctx_used": 0},
+                {"id": 0, "resident": "deepseek-v4.1-flash", "cards": [2], "n_ctx": 131072,
+                 "is_processing": False, "ctx_used": 0},
+                {"id": 1, "resident": "deepseek-v4.1-flash", "cards": [2], "n_ctx": 131072,
+                 "is_processing": False, "ctx_used": 0}]
+        server = ResidentBasaltServer(("127.0.0.1", 0), ResidentBasaltHandler)
+        server.slots = rows
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})   # the listener leads the engine 4001
+        self.listen(4000)
+        self.cmdline(4001, ["basalt", "--serve", "--model", "basalt-test", "--gpu", "0,1",
+                            "--gpu-mode", "pool"])
+        out = self.run_dash(server.server_address[1], "--engine", "basalt")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        d = next(i for i, ln in enumerate(lines) if ln.startswith("deepseek-v4.1-flash"))
+        self.assertTrue(lines[d + 1].startswith("Slot 0 GPU 2  "), out.stdout)
+
+    def test_untagged_rows_keep_the_header_gpu_mapping(self):
+        # rows naming no resident keep HEAD's output byte for byte: their cards never label the slot, even
+        # when the row carries one -- the header model's --gpu list maps their card numbers, as it always did
+        rows = [{"id": 0, "card": 0, "cards": [0], "n_ctx": 131072, "is_processing": False, "ctx_used": 0},
+                {"id": 1, "card": 1, "cards": [1], "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = ResidentBasaltServer(("127.0.0.1", 0), ResidentBasaltHandler)
+        server.slots = rows
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.fake_proc({4000: (1, 4000), 4001: (4000, 4000)})   # the listener leads the engine 4001
+        self.listen(4000)
+        self.cmdline(4001, ["basalt", "--serve", "--model", "basalt-test", "--gpu", "2,3",
+                            "--gpu-mode", "pool"])
+        out = self.run_dash(server.server_address[1], "--engine", "basalt")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        slots = [ln for ln in lines if ln.startswith("Slot ")]
+        self.assertEqual(len(slots), 2, out.stdout)
+        self.assertTrue(slots[0].startswith("Slot 0 GPU 2  "), out.stdout)
+        self.assertTrue(slots[1].startswith("Slot 1 GPU 3  "), out.stdout)
+
+
+class CardsBasaltServer(PoolBasaltServer):
+    cards = None           # the /v1/cards body the test sets; None leaves the path a 404
+    cards_hits = 0         # how many times the script asked for /v1/cards
+
+
+class CardsBasaltHandler(PoolBasaltHandler):
+    # the pool stub plus a /v1/cards naming each card's residents and holder, when the test sets one
+    def do_GET(self):
+        if self.path == "/v1/cards":
+            self.server.cards_hits += 1
+            if self.server.cards is not None:
+                self.respond({"/v1/cards": self.server.cards})
+                return
+        super().do_GET()
+
+
+class LlmStatsCardsTest(unittest.TestCase):
+    """A Basalt router's /v1/cards: which model lives on which card and which card a GPU job holds. The
+    co-resident sub-headers name a resident's mode and cards, the single-model header names the shown
+    model's cards, and every GPU line says what sits on it. The stub ss, nvidia-smi and fake /proc
+    machinery are LlmStatsGpuTest's methods by reference, not by subclassing: its tests must not run a
+    second time."""
+    GPUS_CSV = LlmStatsGpuTest.GPUS_CSV
+    UUIDS_CSV = LlmStatsGpuTest.UUIDS_CSV
+    setUp = LlmStatsGpuTest.setUp
+    fake_proc = LlmStatsGpuTest.fake_proc
+    listen = LlmStatsGpuTest.listen
+    run_dash = LlmStatsGpuTest.run_dash
+    CARD0 = LlmStatsGpuTest.CARD0
+    CARD1 = LlmStatsGpuTest.CARD1
+    QWEN = "qwen4-35b-a3b"
+    DEEPSEEK = "deepseek-v4.1-flash"
+
+    def serve(self, slots, cards=None):
+        server = CardsBasaltServer(("127.0.0.1", 0), CardsBasaltHandler)
+        server.slots = slots
+        server.engine = {}
+        server.cards = cards
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    @staticmethod
+    def row(sid, resident, cards, busy=False, **extra):
+        r = {"id": sid, "resident": resident, "cards": cards, "n_ctx": 131072,
+             "is_processing": busy, "ctx_used": 0}
+        r.update(extra)
+        return r
+
+    def test_subheaders_name_the_mode_and_the_cards(self):
+        # qwen sits on one card ("card 0"), deepseek is split over two and its rows name the mode
+        rows = [self.row(0, self.QWEN, [0], True, state="decoding", ctx_used=4096,
+                         generated=512, tok_s=88.4, max_tokens=2048),
+                self.row(1, self.QWEN, [0]),
+                self.row(0, self.DEEPSEEK, [0, 1], True, state="decoding", ctx_used=1024,
+                         generated=256, tok_s=40.0, max_tokens=1024, gpu_mode="split"),
+                self.row(1, self.DEEPSEEK, [0, 1], True, state="decoding", ctx_used=1024,
+                         generated=128, tok_s=30.0, max_tokens=1024, gpu_mode="split"),
+                self.row(2, self.DEEPSEEK, [0, 1], gpu_mode="split"),
+                self.row(3, self.DEEPSEEK, [0, 1], gpu_mode="split")]
+        cards = {"cards": [{"card": 0, "free_mib": 39826, "reserved_by": None,
+                            "residents": [self.QWEN]},
+                           {"card": 1, "free_mib": 4344, "reserved_by": None,
+                            "residents": [self.DEEPSEEK]}]}
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertIn(f"{self.QWEN}  card 0  processing 1/2", lines)
+        self.assertIn(f"{self.DEEPSEEK}  split 0,1  processing 2/4", lines)
+
+    def test_single_gpu_mode_renders_as_the_card_form(self):
+        # Basalt names a one-card model's mode "single": it renders as "card N", the word never prints
+        rows = [self.row(0, self.QWEN, [1], True, state="decoding", ctx_used=4096,
+                         generated=512, tok_s=88.4, max_tokens=2048, gpu_mode="single"),
+                self.row(1, self.QWEN, [1], gpu_mode="single"),
+                self.row(0, self.DEEPSEEK, [0])]
+        server = self.serve(rows)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertIn(f"{self.QWEN}  card 1  processing 1/2", lines)
+        self.assertNotIn("single", out.stdout)
+
+    def test_pool_is_derived_from_two_cards_lists(self):
+        # one resident's two rows sit on different cards: a pool over their union, not a plain list
+        rows = [self.row(0, self.QWEN, [0]),
+                self.row(1, self.QWEN, [1]),
+                self.row(0, self.DEEPSEEK, [0])]
+        server = self.serve(rows)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        self.assertIn(f"{self.QWEN}  pool 0,1  processing 0/2", lines)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+
+    def test_gpu_lines_name_the_residents_and_the_holder(self):
+        cards = {"cards": [{"card": 0, "free_mib": 39826, "reserved_by": None,
+                            "residents": [self.QWEN]},
+                           {"card": 1, "free_mib": 4344, "reserved_by": "film-clean",
+                            "residents": ["hold:film-clean"]}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        gpu = [ln for ln in out.stdout.splitlines() if ln.startswith("GPU")]
+        self.assertEqual(gpu, [f"{self.CARD0}  {self.QWEN}", f"{self.CARD1}  held film-clean"])
+
+    def test_head_extra_names_the_shown_models_card(self):
+        # a single model on card 1 and no --gpu-mode: the second header line names its card
+        cards = {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                            "residents": ["other-model"]},
+                           {"card": 1, "free_mib": 200, "reserved_by": None,
+                            "residents": ["basalt-test"]}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("card 1", out.stdout.splitlines()[1])
+
+    def test_cards_404_keeps_today_s_gpu_lines_and_header(self):
+        # an older Basalt answers 404 for /v1/cards: the script still asks, then falls back to HEAD's lines
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0},
+                {"id": 1, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=None)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertGreaterEqual(server.cards_hits, 1)   # the script asked for /v1/cards ...
+        lines = out.stdout.splitlines()
+        gpu = [ln for ln in lines if ln.startswith("GPU")]
+        self.assertEqual(gpu, [self.CARD0, self.CARD1])   # ... and fell back to HEAD's plain lines
+        self.assertEqual(lines[0], f"Basalt @ http://127.0.0.1:{server.server_address[1]}   "
+                                   f"model: basalt-test   ctx: 131072")
+        self.assertNotIn("card", lines[1])
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+
+    def test_long_names_stay_within_80_columns(self):
+        long_res = "qwen4-35b-a3b-with-a-resident-name-so-long-it-will-not-fit"
+        long_holder = "film-clean-production-hold-job-with-an-extremely-long-name"
+        cards = {"cards": [{"card": 0, "free_mib": 1, "reserved_by": None, "residents": [long_res]},
+                           {"card": 1, "free_mib": 1, "reserved_by": long_holder, "residents": []}]}
+        rows = [{"id": 0, "n_ctx": 131072, "is_processing": False, "ctx_used": 0}]
+        server = self.serve(rows, cards=cards)
+        out = self.run_dash(server.server_address[1], "--engine", "basalt", "--gpus", "all")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = out.stdout.splitlines()
+        for ln in lines:
+            self.assertLessEqual(len(ln), 80, ln)
+        gpu = [ln for ln in lines if ln.startswith("GPU")]
+        self.assertTrue(gpu[0].endswith("~"), gpu[0])   # the long resident name is cut
+        self.assertTrue(gpu[1].endswith("~"), gpu[1])   # the long holder name is cut
+
+
+class LlmStatsCardsAutoGpuTest(unittest.TestCase):
+    """gpu_indices() on a Basalt router in auto mode: the cards this frame's cards_map names join the
+    cards the server's processes hold, so a held or empty card shows too. "all" and an explicit --gpus
+    list keep their meaning whatever cards_map says."""
+    CARDS = {0: {"reserved_by": None, "residents": ["model-a"]},
+             1: {"reserved_by": "job", "residents": []}}   # card 0 holds a resident, card 1 a GPU job
+
+    def load_mod(self, name, gpus="auto"):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1",
+                                        "--port", "8123", "--gpus", gpus]))
+        mod.server_gpus = lambda port: [0]   # the cards the server's own processes hold
+        return mod
+
+    def test_auto_shows_every_card_the_cards_map_names(self):
+        # card 1 is reserved and holds no server process of its own, yet the router names it: it shows
+        mod = self.load_mod("llm_stats_auto_cards_union")
+        self.assertEqual(mod.gpu_indices(self.CARDS), [0, 1])
+
+    def test_auto_without_a_cards_map_keeps_today_s_cards(self):
+        # no /v1/cards (an older Basalt, a failed read, another engine): the held cards alone
+        mod = self.load_mod("llm_stats_auto_cards_plain")
+        self.assertEqual(mod.gpu_indices(None), [0])
+
+    def test_all_and_an_explicit_list_ignore_the_cards_map(self):
+        for gpus, want in (("all", None), ("1", [1])):
+            mod = self.load_mod(f"llm_stats_auto_{gpus}", gpus)
+            self.assertEqual(mod.gpu_indices(self.CARDS), want, gpus)
+
+
+class LoadedCardsServer(HTTPServer):
+    models = None          # the /v1/models body the test sets
+    cards = None           # the /v1/cards body the test sets; None leaves the path a 404
+    props = None           # the /props body the test sets; None leaves the path a 404
+    slots = []             # the /slots list the test sets
+
+
+class LoadedCardsHandler(StubHandler):
+    # a Basalt router stub: /v1/models, /v1/cards, /props and /slots all set per test
+    def do_GET(self):
+        routes = {
+            "/health": {"service": "basalt", "status": "ok"},
+            "/v1/models": self.server.models,
+            "/metrics": {"engine": {}, "live": {},
+                         "totals": {"requests": 0, "prompt": 0, "reused": 0, "written": 0,
+                                    "prompt_ms": 0.0, "decode_ms": 0.0}},
+            "/slots": self.server.slots,
+        }
+        if self.server.cards is not None:
+            routes["/v1/cards"] = self.server.cards
+        if self.server.props is not None:
+            routes["/props"] = self.server.props
+        self.respond(routes)
+
+
+class LlmStatsCardsHeaderTest(unittest.TestCase):
+    """The header must name a model the router actually holds: /v1/models' first entry is the router's
+    default, not necessarily a resident (live: only qwen3.8-flash-next-vision was resident, yet the
+    header named the default with its ctx). With /v1/cards, the single view shows the first resident
+    and its own ctx, and the multi-resident view puts the model the header's ctx and engine facts
+    belong to first among the names."""
+    QWEN = "qwen4-35b-a3b"
+    QWEN38 = "qwen3.8-flash-next-vision"
+    DEEPSEEK = "deepseek-v4.1-flash"
+    MINI = "mini-7b"     # short enough that both of a two-resident header's names fit beside the ctx
+    NANO = "nano-3b"
+
+    def header(self, models, cards=None, props=None, slots=None):
+        server = LoadedCardsServer(("127.0.0.1", 0), LoadedCardsHandler)
+        server.models, server.cards, server.props = models, cards, props
+        server.slots = slots or []
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        out = run_stats(server.server_address[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return server.server_address[1], out.stdout.splitlines()[0]
+
+    def test_single_view_names_a_resident_not_the_default(self):
+        # live: only qwen3.8-flash-next-vision was resident, yet the header named /v1/models' first
+        # entry, the router's default, with the default's ctx
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.QWEN38, "meta": {"n_ctx": 262144}}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.QWEN38]}]})
+        self.assertEqual(head.split("   ")[1:],
+                         [f"model: {self.QWEN38}", "ctx: 262144"])   # the resident's own ctx
+
+    def test_multi_view_starts_the_names_with_the_shown_model(self):
+        # live: the header showed qwen4-35b-a3b +1 with qwen3.8's ctx and engine facts: the model the
+        # header's ctx belongs to comes first when it is among the residents
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                      {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.QWEN]},
+                             {"card": 1, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.DEEPSEEK]}]},
+            props={"model_alias": self.DEEPSEEK},
+            slots=[{"id": 0, "resident": self.QWEN, "cards": [0], "n_ctx": 131072,
+                    "is_processing": False, "ctx_used": 0},
+                   {"id": 0, "resident": self.DEEPSEEK, "cards": [1], "n_ctx": 262144,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head, f"Basalt @ http://127.0.0.1:{port}   "
+                               f"model: {self.DEEPSEEK} +1   ctx: 262144")
+
+    def test_multi_view_orders_the_names_without_a_cards_map(self):
+        # /v1/cards 404 (an older Basalt, a failed read): the header still puts the model whose ctx it
+        # prints first among the names, exactly as it does when /v1/cards answers
+        port, head = self.header(
+            {"data": [{"id": self.MINI, "meta": {"n_ctx": 262144}}]},
+            slots=[{"id": 0, "resident": self.NANO, "cards": [1], "n_ctx": 131072,
+                    "is_processing": False, "ctx_used": 0},
+                   {"id": 0, "resident": self.MINI, "cards": [0], "n_ctx": 262144,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head, f"Basalt @ http://127.0.0.1:{port}   "
+                               f"model: {self.MINI} + {self.NANO}   ctx: 262144")
+
+    def test_the_multi_view_ctx_is_the_labelled_models_own_not_the_first_rows(self):
+        # the /v1/models entries name no ctx and the first slot row belongs to the other resident: the
+        # header's ctx is the labelled model's own row's, never slots[0]'s (review finding 3: the old
+        # header fell back to slots[0], B's row, and printed "mod-a + mod-b   ctx: 2000")
+        port, head = self.header(
+            {"data": [{"id": self.MINI}, {"id": self.NANO}]},
+            slots=[{"id": 0, "resident": self.NANO, "cards": [1], "n_ctx": 2000,
+                    "is_processing": False, "ctx_used": 0},
+                   {"id": 0, "resident": self.MINI, "cards": [0], "n_ctx": 4096,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head, f"Basalt @ http://127.0.0.1:{port}   "
+                               f"model: {self.MINI} + {self.NANO}   ctx: 4096")
+
+    def test_without_a_cards_map_the_header_keeps_the_default_model(self):
+        # no /v1/cards (an older Basalt, a failed read): nothing to correct the header with, so it
+        # names what server_info picked, the router's default, as it always did
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.QWEN38, "meta": {"n_ctx": 262144}}]})
+        self.assertEqual(head.split("   ")[1:], [f"model: {self.QWEN}", "ctx: 524288"])
+
+    def test_single_view_names_the_resident_the_slot_rows_belong_to(self):
+        # the default is not loaded and the cards name two residents, but the only slot rows are
+        # deepseek's: the header names deepseek with its ctx, not the card order's first resident
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.QWEN38, "meta": {"n_ctx": 131072}},
+                      {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.QWEN38]},
+                             {"card": 1, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.DEEPSEEK]}]},
+            slots=[{"id": 0, "resident": self.DEEPSEEK, "cards": [1], "n_ctx": 262144,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head.split("   ")[1:],
+                         [f"model: {self.DEEPSEEK}", "ctx: 262144"])
+
+    def test_multi_view_takes_the_ctx_of_the_first_named_resident(self):
+        # the default is not loaded: the header's ctx (and the engine facts gpu_flags looks up for it)
+        # follow the first named resident, not the default's
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}},
+                      {"id": self.QWEN38, "meta": {"n_ctx": 131072}}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.QWEN38]},
+                             {"card": 1, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.DEEPSEEK]}]},
+            slots=[{"id": 0, "resident": self.DEEPSEEK, "cards": [1], "n_ctx": 262144,
+                    "is_processing": False, "ctx_used": 0},
+                   {"id": 0, "resident": self.QWEN38, "cards": [0], "n_ctx": 131072,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head, f"Basalt @ http://127.0.0.1:{port}   "
+                               f"model: {self.DEEPSEEK} +1   ctx: 262144")
+
+    def test_a_resident_with_no_entry_falls_back_to_its_slot_rows_ctx(self):
+        # after the swap to a resident /v1/models does not list: no entry, so no ctx from it -- the
+        # header falls back to the n_ctx of the resident's own slot rows instead of showing "-"
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.QWEN38, "meta": {"n_ctx": 131072}}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.DEEPSEEK]}]},
+            slots=[{"id": 0, "resident": self.DEEPSEEK, "cards": [0], "n_ctx": 262144,
+                    "is_processing": False, "ctx_used": 0}])
+        self.assertEqual(head.split("   ")[1:],
+                         [f"model: {self.DEEPSEEK}", "ctx: 262144"])
+
+    def test_a_meta_that_is_not_a_dict_does_not_raise_the_frame(self):
+        # a /v1/models entry whose "meta" is a truthy non-dict must not raise outside any try: the
+        # entry's own context_length backs it up instead
+        port, head = self.header(
+            {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}},
+                      {"id": self.DEEPSEEK, "meta": ["x"], "context_length": 262144}]},
+            cards={"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                              "residents": [self.DEEPSEEK]}]})
+        self.assertEqual(head.split("   ")[1:],
+                         [f"model: {self.DEEPSEEK}", "ctx: 262144"])
+
+
+# The single-resident frame LlmStatsResidentMetricsTest.test_a_single_resident_frame_is_byte_identical
+# renders with its stubbed bodies, captured before the per-resident /metrics read was added: that test's
+# ?model= block carries different figures and a record on purpose, so a stray fetch would change it.
+RESIDENT_METRICS_SINGLE_FRAME = (
+    'Basalt @ http://127.0.0.1:8123   model: qwen4-35b-a3b   ctx: 131072\n'
+    '           basalt 0.6.2, Q4_K_XL, kv fp16\n'
+    '------------------------------------------------------------------------\n'
+    'Load       processing: 2   queued: 1\n'
+    'Live       idle\n'
+    'Prefill    last        - tok/s   avg/req        - tok/s   (- tok, - cached)\n'
+    'Generate   last        - tok/s   avg/req        - tok/s   (- tok)\n'
+    'Draft (last req) accepted -/-\n'
+    'Slot 0        idle      0.0k/131k [----------------]\n'
+    '        last      - in      - cached  ttft 0.25s   512 out      - tok/s  acc   -\n'
+    'GPU n/a\n'
+    '------------------------------------------------------------------------\n'
+    'last = most recent request, avg/req = per request since start. Ctrl+C to exit.'
+)
+
+
+class LlmStatsResidentMetricsTest(unittest.TestCase):
+    """A Basalt router with two residents loaded answers /metrics?model=<name> with that resident's own
+    block: the Load line adds every resident's live figures up, each section's rows take their "last"
+    record from their own resident's block, and the extras line names the model the Prefill/Generate/
+    Draft/Experts figures below belong to -- those figures are that resident's own totals, engine and
+    live. A single-resident frame renders byte for byte as before, and fetches one only when the header
+    was corrected to a loaded resident that is not the router's default, whose facts it then shows."""
+    QWEN = "qwen4-35b-a3b"
+    DEEPSEEK = "deepseek-v4.1-flash"
+    QWEN38 = "qwen3.8-flash-next-vision"
+    REC_512 = {"slot": 0, "time": 900.0, "ttft_s": 0.25, "duration_s": 2.0, "output_tokens": 512}
+    REC_256 = {"slot": 0, "time": 901.0, "ttft_s": 0.5, "duration_s": 3.0, "output_tokens": 256}
+
+    def load(self, name, bodies, once=False):
+        """The module in-process with get() stubbed by path, the ?model= queries included: a path the
+        bodies do not carry raises, like a read that failed."""
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader(name, str(SCRIPT))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+        loader.exec_module(mod)   # module level only defines: nothing is fetched or printed
+        mod.configure(mod.p.parse_args(["--engine", "basalt", "--host", "127.0.0.1", "--port", "8123"]))
+        mod.get = lambda path, **kw: bodies[path]
+        mod.ONCE = once
+        return mod
+
+    @staticmethod
+    def row(resident, cards, n_ctx):
+        return {"id": 0, "resident": resident, "cards": cards, "n_ctx": n_ctx,
+                "is_processing": False, "ctx_used": 0}
+
+    def test_load_line_adds_every_residents_live_figures_up(self):
+        # both residents run two requests each: the Load line counts four and queues two, not the
+        # shown model's own two and one
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2"},
+                         "live": {"state": "idle", "slots": {"active": 2}, "queued": 1},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN}, "live": {"slots": {"active": 2}, "queued": 1},
+                 "requests": [], "totals": {}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK}, "live": {"slots": {"active": 2}, "queued": 1},
+                 "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_resident_load", bodies)
+        out = mod.render()
+        self.assertIn("Load       processing: 4   queued: 2", out)
+
+    def test_a_rows_last_record_comes_from_its_own_residents_block(self):
+        # both residents finished a request: deepseek's row shows its own block's 256 out, not the
+        # all-dash line it gets while only the shown model's /metrics is read
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2"},
+                         "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                         "requests": [self.REC_512], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN}, "live": {"slots": {"active": 1}, "queued": 0},
+                 "requests": [self.REC_512], "totals": {}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK}, "live": {"slots": {"active": 1}, "queued": 0},
+                 "requests": [self.REC_256], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_resident_own_records", bodies)
+        lines = mod.render().splitlines()
+        q = next(i for i, ln in enumerate(lines) if ln.startswith(self.QWEN))
+        d = next(i for i, ln in enumerate(lines) if ln.startswith(self.DEEPSEEK))
+        self.assertIn("512 out", lines[q + 2])   # the sub-header, the slot row, then the detail row
+        self.assertIn("256 out", lines[d + 2])
+
+    def test_extras_line_names_the_shown_model(self):
+        # the extras and the Prefill/Generate/Draft/Experts lines below them are the shown model's:
+        # in this view the extras line starts with the header's first name, and both residents answer
+        # /metrics?model= with figures of their own, so the labelled line and the counts under it must
+        # be names[0]'s -- neither the router default's nor the other resident's
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q8_0",
+                                    "kv": "fp8"},
+                         "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                         "requests": [],
+                         "totals": {"requests": 1, "prompt": 500, "reused": 0, "written": 1000,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q4_K_XL", "kv": "fp16"},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [],
+                 "totals": {"requests": 1, "prompt": 5, "reused": 0, "written": 2,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK, "version": "0.6.2", "quant": "Q2_K_XL",
+                            "kv": "int8"},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [],
+                 "totals": {"requests": 1, "prompt": 77, "reused": 0, "written": 77,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_resident_label", bodies)
+        out = mod.render()
+        head = out.splitlines()
+        self.assertTrue(head[1].startswith("           " + self.QWEN + ": "), head[1])
+        self.assertEqual(head[1], f"           {self.QWEN}: basalt 0.6.2, Q4_K_XL, kv fp16")
+        # the counts are names[0]'s own totals: neither the default's 500/1000 nor DEEPSEEK's 77/77
+        self.assertEqual(rate_counts(out), (5, 0, 2))
+
+    def test_the_labelled_residents_own_figures_are_the_ones_shown(self):
+        # the router default Z is not loaded, so the view is labelled with the header's first name,
+        # QWEN: the Prefill/Generate counts, the Live line and the Experts line are QWEN's own block's
+        # totals, engine and live -- Z's 1000 written, its idle state and its expert_total must not show
+        Z = "zephyr-7b-default"
+        bodies = {
+            "/v1/models": {"data": [{"id": Z, "meta": {"n_ctx": 32768}},
+                                    {"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": Z, "version": "0.6.2", "expert_total": 99},
+                         "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                         "requests": [],
+                         "totals": {"requests": 1, "prompt": 500, "reused": 0, "written": 1000,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN, "version": "0.7.0"},
+                 "live": {"state": "loading", "slots": {"active": 1}, "queued": 0},
+                 "requests": [],
+                 "totals": {"requests": 1, "prompt": 7, "reused": 0, "written": 1,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK, "version": "0.7.0"},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [],
+                 "totals": {"requests": 1, "prompt": 9, "reused": 0, "written": 1,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_labelled_figures", bodies)
+        out = mod.render()
+        lines = out.splitlines()
+        self.assertTrue(lines[1].startswith("           " + self.QWEN + ": "), lines[1])
+        self.assertEqual(rate_counts(out), (7, 0, 1))   # QWEN's totals, not Z's 500/1000
+        self.assertEqual(live_line(out), "Live       loading")   # QWEN's live block, not Z's idle
+        self.assertNotIn("Experts", out)   # QWEN's block names no routed experts: Z's 99 stays hidden
+
+    def test_two_residents_busy_the_live_and_generate_counts_are_the_labelled_models_own(self):
+        # both residents run one request each: the Live line and the Generate in-flight count are the
+        # labelled model's own row's, not both rows' (review finding 1: under A's label the old frame
+        # counted B's busy row too -- "Live 20.0 tok/s  2 req, 510 tok" and "+510 in flight")
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": "zephyr-7b-default"},
+                         "live": {"state": "idle", "slots": {"active": 2}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN},
+                 "live": {"state": "generating", "tok_s": 20, "slots": {"active": 1}, "queued": 0},
+                 "requests": [],
+                 "totals": {"requests": 1, "prompt": 100, "reused": 0, "written": 40,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            # B's busy row comes first in /slots: the header reorders A to the front, A is labelled
+            "/slots": [{"id": 0, "resident": self.DEEPSEEK, "cards": [1], "n_ctx": 262144,
+                        "is_processing": True, "state": "decoding", "ctx_used": 100,
+                        "generated": 500, "max_tokens": 1024},
+                       {"id": 0, "resident": self.QWEN, "cards": [0], "n_ctx": 131072,
+                        "is_processing": True, "state": "decoding", "ctx_used": 100,
+                        "generated": 10, "max_tokens": 2048}],
+        }
+        mod = self.load("llm_stats_two_busy", bodies)
+        out = mod.render()
+        live = live_line(out)
+        self.assertIn("20.0 tok/s", live)   # the labelled model's live rate
+        self.assertNotIn("510", live)       # the other resident's 500 tok are not counted
+        self.assertNotIn("2 req", live)
+        self.assertIn("generated 10", live)   # the labelled model's own busy row's count
+        gen = rate_line(out, "Generate")
+        self.assertIn("+10 in flight", gen)   # its in-flight count is its own row's
+        self.assertNotIn("+510", gen)
+
+    def test_two_residents_busy_the_experts_fractions_are_the_labelled_models_own(self):
+        # both residents run one request each and both rows carry hit dicts: the fractions average the
+        # labelled model's busy rows only (review finding 2: B's cpu-heavy row dragged the line under
+        # A's label to "VRAM 1.0% ... CPU/RAM 99.0%", B's split, instead of A's own 100/0/0)
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": "zephyr-7b-default", "expert_total": 99},
+                         "live": {"state": "idle", "slots": {"active": 2}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN, "expert_total": 8},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK, "expert_total": 8},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/slots": [{"id": 0, "resident": self.QWEN, "cards": [0], "n_ctx": 131072,
+                        "is_processing": True, "state": "decoding", "ctx_used": 100,
+                        "generated": 5,
+                        "hit": {"vram": 1, "peer": 0, "cpu": 0, "lookups_s": 1}},
+                       {"id": 0, "resident": self.DEEPSEEK, "cards": [1], "n_ctx": 262144,
+                        "is_processing": True, "state": "decoding", "ctx_used": 100,
+                        "generated": 5,
+                        "hit": {"vram": 0, "peer": 0, "cpu": 1, "lookups_s": 100}}],
+        }
+        mod = self.load("llm_stats_two_busy_experts", bodies)
+        exp = [ln for ln in mod.render().splitlines() if ln.startswith("Experts")]
+        self.assertEqual(exp, ["Experts    VRAM 100.0%  peer card   0.0%  CPU/RAM   0.0%"])
+
+    def test_a_corrected_single_view_shows_the_residents_own_facts(self):
+        # the default qwen4-35b-a3b is not loaded and the only slot rows are qwen3.8's: the header names
+        # that resident, so the version/quant/kv are its own /metrics?model= block's, not the
+        # unqualified /metrics' default ones
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                     "residents": [self.QWEN38]}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q8_0", "kv": "fp8"},
+                         "live": {"state": "idle", "slots": {"active": 0}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN38:
+                {"engine": {"model": self.QWEN38, "version": "0.7.0", "quant": "Q4_K_XL", "kv": "fp16"},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN38, [0], 262144)],
+        }
+        mod = self.load("llm_stats_single_corrected", bodies)
+        lines = mod.render().splitlines()
+        self.assertEqual(lines[0], "Basalt @ http://127.0.0.1:8123   "
+                                   f"model: {self.QWEN38}   ctx: 262144")
+        self.assertEqual(lines[1], "           basalt 0.7.0, card 0, Q4_K_XL, kv fp16")
+        # that resident's block cannot be read: no version/quant/kv at all rather than the default's
+        unreadable = {k: v for k, v in bodies.items() if not k.startswith("/metrics?model=")}
+        mod = self.load("llm_stats_single_unreadable", unreadable)
+        self.assertEqual(mod.render().splitlines()[1], "           card 0")
+
+    def test_a_corrected_single_view_shows_the_residents_own_live_totals_and_records(self):
+        # the default qwen4-35b-a3b is not loaded and the only slot rows are qwen3.8's: the Live line,
+        # the Load line, the Prefill/Generate totals and the row's record are that resident's own
+        # block's, not the unqualified /metrics' default ones (review finding 4: under `model: mod-b`
+        # the old frame showed "Live unloaded", the default's 999 tok and gave mod-b's rows no record)
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                      "residents": [self.QWEN38]}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q8_0", "kv": "fp8"},
+                         "live": {"state": "unloaded", "slots": {"active": 0}, "queued": 0},
+                         "requests": [{"slot": 0, "time": 800.0, "ttft_s": 0.5, "duration_s": 2.0,
+                                       "output_tokens": 777}],
+                         "totals": {"requests": 1, "prompt": 999, "reused": 0, "written": 999,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/metrics?model=" + self.QWEN38:
+                {"engine": {"model": self.QWEN38, "version": "0.7.0", "quant": "Q4_K_XL", "kv": "fp16"},
+                 "live": {"state": "loading", "slots": {"active": 1}, "queued": 2},
+                 "requests": [self.REC_512],
+                 "totals": {"requests": 1, "prompt": 500, "reused": 100, "written": 250,
+                            "prompt_ms": 500.0, "decode_ms": 500.0}},
+            "/slots": [self.row(self.QWEN38, [0], 262144)],
+        }
+        mod = self.load("llm_stats_corrected_figures", bodies)
+        out = mod.render()
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Basalt @ http://127.0.0.1:8123   "
+                                   f"model: {self.QWEN38}   ctx: 262144")
+        self.assertEqual(lines[1], "           basalt 0.7.0, card 0, Q4_K_XL, kv fp16")
+        self.assertIn("Load       processing: 1   queued: 2", out)   # the resident's own live figures
+        self.assertEqual(live_line(out), "Live       loading")       # not the default's "unloaded"
+        self.assertEqual(rate_counts(out), (400, 100, 250))          # not the default's 999
+        self.assertIn("512 out", out)                                # the resident's own record
+        self.assertNotIn("777 out", out)                             # not the default's
+
+    def test_extras_engine_facts_come_from_the_labelled_models_block(self):
+        # the default Z is not loaded, so the view labels the extras with X: the facts must be X's too
+        # -- the unqualified /metrics is Z's and its quant must not leak into the line
+        Z = "zephyr-7b-default"
+        bodies = {
+            "/v1/models": {"data": [{"id": Z, "meta": {"n_ctx": 32768}},
+                                    {"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": Z, "version": "0.6.2", "quant": "Q8_0", "kv": "fp8"},
+                         "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q4_K_XL", "kv": "fp16"},
+                 "live": {"slots": {"active": 1}, "queued": 0}, "requests": [], "totals": {}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK, "version": "0.6.2", "quant": "Q2_K_XL",
+                            "kv": "int8"},
+                 "live": {"slots": {"active": 1}, "queued": 0}, "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_resident_facts", bodies)
+        head = mod.render().splitlines()
+        self.assertEqual(head[1], f"           {self.QWEN}: basalt 0.6.2, Q4_K_XL, kv fp16")
+
+    def test_a_labelled_block_without_a_dict_engine_shows_no_engine_facts(self):
+        # the labelled resident's own block answers but names no dict engine: the extras line keeps no
+        # version/quant/kv at all rather than the default's (review finding 5: the old frame kept the
+        # unqualified /metrics' engine under the label, "qwen4-35b-a3b: basalt 0.6.2, Q8_0, kv fp8")
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": "zephyr-7b-default", "version": "0.6.2",
+                                    "quant": "Q8_0", "kv": "fp8"},
+                         "live": {"state": "idle", "slots": {"active": 2}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": "not-a-dict",
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK, "version": "0.7.0"},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_labelled_bad_engine", bodies)
+        out = mod.render()
+        self.assertEqual(out.splitlines()[1], "")   # no engine facts at all, not even the label
+        self.assertNotIn("0.6.2", out)              # the default's version stays hidden
+        self.assertNotIn("Q8_0", out)
+        # the same when the block names no engine at all
+        blk = dict(bodies["/metrics?model=" + self.QWEN])
+        del blk["engine"]
+        no_engine = dict(bodies, **{"/metrics?model=" + self.QWEN: blk})
+        mod = self.load("llm_stats_labelled_no_engine", no_engine)
+        self.assertEqual(mod.render().splitlines()[1], "")
+
+    def test_a_corrected_view_whose_resident_has_no_block_of_its_own_shows_no_figures_of_the_default(self):
+        # the corrected resident's /metrics?model= fails (the bodies do not carry it, like a 500) and the
+        # unqualified /metrics is the default's, another model's: the Live line, the Load line, the
+        # Prefill/Generate totals and the records stay unknown rather than falling back to it -- its
+        # "unloaded", its 3/1 load, its 999 totals and its 777 record must not show under the resident
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                      "residents": [self.QWEN38]}]},
+            "/metrics": {"engine": {"model": self.QWEN},
+                         "live": {"state": "unloaded", "slots": {"active": 3}, "queued": 1},
+                         "requests": [{"slot": 0, "time": 800.0, "ttft_s": 0.5, "duration_s": 2.0,
+                                       "output_tokens": 777}],
+                         "totals": {"requests": 1, "prompt": 999, "reused": 0, "written": 999,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/slots": [self.row(self.QWEN38, [0], 262144)],
+        }
+        mod = self.load("llm_stats_corrected_foreign", bodies)
+        out = mod.render()
+        self.assertTrue(out.startswith("Basalt @ http://127.0.0.1:8123   model: " + self.QWEN38), out)
+        self.assertEqual(live_line(out), "Live       -")             # not the default's "unloaded"
+        self.assertIn("Load       processing: -   queued: -", out)   # not the default's 3/1
+        self.assertEqual(rate_counts(out), (None, None, None))       # not the default's 999/999
+        self.assertNotIn("999 tok", out)
+        self.assertNotIn("777 out", out)                             # its record pairs with no row
+
+    def test_two_live_frames_of_a_foreign_corrected_view_keep_the_avgs_dashed(self):
+        # review finding 8: two live frames (not --once) of the corrected view labelled
+        # qwen3.8-flash-next, whose /metrics?model= answers 500 (the bodies do not carry it) while
+        # the unqualified /metrics is qwen4-35b-a3b's block, another model's. total_sample() fills
+        # TOT from the unqualified /metrics' records every frame, and between the frames a qwen4
+        # record arrives (its time after the first frame's start): the avgs it measures are another
+        # model's, so both lines keep their avgs dashed rather than showing them
+        label = "qwen3.8-flash-next"
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                     "residents": [label]}]},
+            "/metrics": {"engine": {"model": self.QWEN},
+                         "live": {"state": "idle", "slots": {"active": 0}, "queued": 0},
+                         "requests": [], "totals": {}},
+            "/slots": [self.row(label, [0], 262144)],
+        }
+        mod = self.load("llm_stats_corrected_foreign_avg", bodies)
+        clock = TotalClock()
+        mod.time = clock   # render()'s and total_sample()'s clock: the test says when a frame happens
+        mod.render()   # frame 1: the view starts here, TOT's t0 is this frame's wall
+        t0 = mod.TOT["t0"]
+        self.assertEqual(t0, clock.wall)
+        clock.t += 1.0
+        clock.wall += 1.0
+        bodies["/metrics"]["requests"] = [   # a qwen4 record lands between the two frames
+            {"slot": 0, "time": t0 + 0.5, "ttft_s": 0.0, "duration_s": 2.0, "output_tokens": 500,
+             "prompt_ms": 1000.0, "prompt_tokens": 500, "reused": 0}]
+        out = mod.render()   # frame 2: the record has been measured into TOT
+        self.assertGreater(mod.TOT["pre_s"], 0.0)   # the record was measured: the dashes below are
+        self.assertGreaterEqual(mod.TOT["gen_s"], 1.0)   # the fix hiding another model's avgs, not nothing measured
+        self.assertIn("avg        - tok/s", rate_line(out, "Prefill"))
+        self.assertIn("avg        - tok/s", rate_line(out, "Generate"))
+
+    def test_a_multi_view_whose_labelled_model_has_no_block_of_its_own_shows_no_figures_of_the_default(self):
+        # names[0]'s /metrics?model= fails (the bodies do not carry it, like a 500) and the unqualified
+        # /metrics is the router default Z's, another model's: the Live line, the Load line, the
+        # Prefill/Generate totals and the records stay unknown -- Z's "unloaded", its 5/2 load, its 999
+        # totals and its 777 record must not show under QWEN's label, and the other resident's readable
+        # block does not stand in for the labelled model's
+        Z = "zephyr-7b-default"
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": Z},
+                         "live": {"state": "unloaded", "slots": {"active": 5}, "queued": 2},
+                         "requests": [{"slot": 0, "time": 800.0, "ttft_s": 0.5, "duration_s": 2.0,
+                                       "output_tokens": 777}],
+                         "totals": {"requests": 1, "prompt": 999, "reused": 0, "written": 999,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_multi_foreign", bodies)
+        out = mod.render()
+        self.assertTrue(out.startswith("Basalt @ http://127.0.0.1:8123   model: " + self.QWEN), out)
+        self.assertEqual(live_line(out), "Live       -")             # not Z's "unloaded"
+        self.assertIn("Load       processing: -   queued: -", out)   # not Z's 5/2, nor DEEPSEEK's 1/0
+        self.assertEqual(rate_counts(out), (None, None, None))       # not Z's 999/999
+        self.assertNotIn("999 tok", out)
+        self.assertNotIn("777 out", out)                             # Z's record pairs with no row
+
+    def test_a_single_resident_frame_is_byte_identical(self):
+        # one resident: the frame never asks for /metrics?model= -- the stub's ?model= block carries
+        # different figures and a record on purpose, so a stray fetch would change this golden
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}}]},
+            "/metrics": {"engine": {"model": self.QWEN, "version": "0.6.2", "quant": "Q4_K_XL",
+                                    "kv": "fp16"},
+                         "live": {"state": "idle", "slots": {"active": 2}, "queued": 1},
+                         "requests": [self.REC_512], "totals": {}},
+            "/metrics?model=" + self.QWEN:
+                {"engine": {"model": self.QWEN}, "live": {"slots": {"active": 7}, "queued": 3},
+                 "requests": [{"slot": 0, "time": 902.0, "output_tokens": 777}], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072)],
+        }
+        mod = self.load("llm_stats_single_resident_frame", bodies, once=True)
+        self.assertEqual(mod.render(), RESIDENT_METRICS_SINGLE_FRAME)
 
 
 class RouterBasaltServer(PoolBasaltServer):

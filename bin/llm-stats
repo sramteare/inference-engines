@@ -8,7 +8,8 @@ Usage: llm-stats [--port 8000] [--port 8001 ...] [--host localhost] [--interval 
 all shows every card, and a comma list like 0 or 0,1 shows those cards.
 Requires llama-server started with --metrics (llm-serve does this).
 """
-import argparse, json, math, os, re, subprocess, sys, time, urllib.request
+import argparse, json, math, os, re, subprocess, sys, time
+import urllib.parse, urllib.request
 
 
 def gpus_arg(s):
@@ -124,9 +125,9 @@ def prom_metrics(path):
     return out
 
 
-def basalt_metrics():
-    """Basalt's JSON /metrics mapped onto the llama.cpp counter names."""
-    j = get("/metrics")
+def basalt_counters(j):
+    """One Basalt /metrics block -- the unqualified one or a resident's own -- mapped onto the llama.cpp
+    counter names; a block that is not a dict names no counter."""
     j = j if isinstance(j, dict) else {}   # tolerate a malformed body: keep only dict blocks
     t, live = j.get("totals"), j.get("live")
     t, live = t if isinstance(t, dict) else {}, live if isinstance(live, dict) else {}
@@ -147,7 +148,13 @@ def basalt_metrics():
         m["requests_processing"] = slots["active"]
     if live.get("queued") is not None:
         m["requests_deferred"] = live["queued"]
-    return m, j
+    return m
+
+
+def basalt_metrics():
+    """Basalt's JSON /metrics mapped onto the llama.cpp counter names."""
+    j = get("/metrics")
+    return basalt_counters(j), j if isinstance(j, dict) else {}
 
 
 def metrics():
@@ -172,8 +179,46 @@ def metrics():
     return prom_metrics("/metrics"), None
 
 
+def resident_block(name):
+    """One resident's own Basalt /metrics?model= block, read the way resident_blocks() reads them:
+    None when the read fails or the body is not a dict."""
+    try:
+        b = get("/metrics?model=" + urllib.parse.quote(name, safe=""))
+    except Exception:
+        return None
+    return b if isinstance(b, dict) else None
+
+
+def resident_blocks(names):
+    """Each named resident's own Basalt /metrics?model= block -- that resident's engine, live, requests
+    and totals -- as {name: block}; a failed or non-dict answer leaves the resident out, and its rows
+    fall back to the shown model's block. Only the multi-resident view fetches them."""
+    out = {}
+    for name in names:
+        b = resident_block(name)
+        if b is not None:
+            out[name] = b
+    return out
+
+
+def resident_load(blocks):
+    """The (processing, queued) the per-resident blocks add up to: each block's live.slots.active and
+    live.queued, an unusable field counting as 0. The multi-resident view's Load line shows these."""
+    active = queued = 0
+    for b in blocks.values():
+        lv = b.get("live")
+        lv = lv if isinstance(lv, dict) else {}
+        sl = lv.get("slots")
+        sl = sl if isinstance(sl, dict) else {}
+        if is_num(sl.get("active")):
+            active += sl["active"]
+        if is_num(lv.get("queued")):
+            queued += lv["queued"]
+    return active, queued
+
+
 def server_info():
-    """(model, ctx) from /v1/models, falling back to /props."""
+    """(model, ctx, the usable /v1/models entries) from /v1/models, falling back to /props."""
     model, ctx = "?", None
     data = []
     try:
@@ -196,14 +241,63 @@ def server_info():
         ctx = ctx or (props.get("default_generation_settings") or {}).get("n_ctx")
     except Exception:
         pass
-    return model, ctx
+    return model, ctx, data
 
 
-def gpu(indices=None):
+def entry_ctx(models, name):
+    """The ctx a /v1/models entry names for `name`: meta.n_ctx or context_length, None when the list
+    carries no such entry or no ctx. A "meta" that is not a dict names no n_ctx: the entry's own
+    context_length backs it up."""
+    for d in models if isinstance(models, list) else []:
+        if isinstance(d, dict) and d.get("id") == name:
+            meta = d.get("meta")
+            return (meta.get("n_ctx") if isinstance(meta, dict) else None) or d.get("context_length")
+    return None
+
+
+def row_ctx(slots, name):
+    """The n_ctx a slot row names for `name` -- the rows carry "resident" and "n_ctx" -- None when no
+    usable row belongs to it."""
+    for r in slots if isinstance(slots, list) else []:
+        if isinstance(r, dict) and r.get("resident") == name and is_num(r.get("n_ctx")):
+            return r.get("n_ctx")
+    return None
+
+
+def card_on(idx, cards):
+    """What a server_cards() map names on card idx: the resident model names joined with "+", or
+    "held <holder>" for a card whose reserved_by names a GPU job (a "hold:" resident is never a model);
+    "" when the map says nothing about the card."""
+    c = cards.get(idx) if isinstance(cards, dict) else None
+    if not isinstance(c, dict):
+        return ""
+    if c.get("reserved_by"):
+        return f"held {c['reserved_by']}"
+    names = [n for n in c.get("residents") or []
+             if isinstance(n, str) and n and not n.startswith("hold:")]
+    return "+".join(names)
+
+
+def card_residents(cards):
+    """The model names a server_cards() map holds as residents, in card order with no duplicates; a
+    "hold:" name is a GPU job holding a card, never a model."""
+    out = []
+    if not isinstance(cards, dict):
+        return out
+    for i in sorted(cards):
+        c = cards[i]
+        for n in (c.get("residents") if isinstance(c, dict) else None) or []:
+            if isinstance(n, str) and n and not n.startswith("hold:") and n not in out:
+                out.append(n)
+    return out
+
+
+def gpu(indices=None, cards=None):
     """One line per card whose index is in indices (None, or no match, = every card). A row is skipped when its
     index is not an integer or it has other than exactly 6 fields; in a usable row a field that is not a number
     shows as "-" in the column width a number would have. "GPU n/a" when nvidia-smi fails, is missing or times
-    out, or when no row is usable."""
+    out, or when no row is usable. With a server_cards() map, every line gets what is on that card after two
+    spaces (card_on()), the names cut with a "~" to keep the line within 80 columns."""
     def cell(s, spec, dash, scale=1):   # a field as a number, or the dash padded to that column's width
         try:
             return format(float(s) / scale, spec)
@@ -230,7 +324,13 @@ def gpu(indices=None):
             mu = cell(fields[2], "5.1f", "    -", 1024)
             mt = cell(fields[3], ".1f", "-", 1024)
             pw = cell(fields[4], "5.0f", "    -")
-            rows.append((idx, f"GPU {idx} {u}%  VRAM {mu}/{mt} GiB  {pw} W  {fields[5]} C"))
+            ln = f"GPU {idx} {u}%  VRAM {mu}/{mt} GiB  {pw} W  {fields[5]} C"
+            if cards is not None:   # what /v1/cards names on this card, cut to keep the line inside 80
+                on = card_on(idx, cards)
+                room = 80 - len(ln) - 2
+                if on and room > 0:
+                    ln = f"{ln}  {_cut(on, room)}"
+            rows.append((idx, ln))
         if not rows:
             raise ValueError("no parsable nvidia-smi line")
         if indices:
@@ -355,9 +455,35 @@ def server_gpu_flags(port):
         return None, None
 
 
-def gpu_indices():
+def server_cards():
+    """The Basalt router's /v1/cards: {card index: {"reserved_by": holder or None, "residents": [names]}}.
+    "residents" are the models on that card, a name starting with "hold:" a GPU job holding it, and
+    "reserved_by" names the holder. None when the read fails or the body is unusable (an older Basalt
+    answers 404), so every caller falls back to what it prints without it."""
+    try:
+        j = get("/v1/cards")
+        j = j if isinstance(j, dict) else {}   # tolerate a malformed body: keep only dict entries
+        out = {}
+        for c in j.get("cards") or []:
+            if not isinstance(c, dict):
+                continue
+            i = c.get("card")
+            if isinstance(i, bool) or not isinstance(i, int):
+                continue
+            res = c.get("residents")
+            res = [n for n in res if isinstance(n, str) and n] if isinstance(res, list) else []
+            holder = c.get("reserved_by")
+            out[i] = {"reserved_by": holder if isinstance(holder, str) and holder else None,
+                      "residents": res}
+        return out or None
+    except Exception:
+        return None
+
+
+def gpu_indices(cards_map=None):
     """Which cards gpu() shows for --gpus and the current port; None = every card. auto refreshes server_gpus()
-    at most every 5 s like LAST_DETECT does, so its None ("cannot tell") is cached too."""
+    at most every 5 s like LAST_DETECT does, so its None ("cannot tell") is cached too. A Basalt router's
+    cards_map joins every card it names: a held or empty card holds no server process of its own."""
     global GPU_CACHE, GPU_CACHE_AT
     if GPU_OPTION == "all":
         return None
@@ -368,6 +494,9 @@ def gpu_indices():
     if GPU_CACHE_AT is None or time.monotonic() - GPU_CACHE_AT >= 5:
         GPU_CACHE_AT = time.monotonic()
         GPU_CACHE = server_gpus(PORT)
+    if (GPU_CACHE is not None and ENGINE == "basalt"
+            and isinstance(cards_map, dict) and cards_map):
+        return sorted(set(GPU_CACHE) | set(cards_map))
     return GPU_CACHE
 
 
@@ -701,14 +830,20 @@ def k_field(v, cap):
     return f"{k:5.1f}k" if k < 999.95 else f"{k:5.0f}k"
 
 
-def rec_owner(r, start_slot):
-    """The slot a finished record belongs to. Basalt's own "slot" field is only the lowest free index
-    unless /slots was read while the request ran, so a pool record can name another slot's row: its
-    start time, which the busy row carries as "started", names the row that really ran it."""
+def rec_owner(r, start_slot, resident, first_cards):
+    """The (resident, cards, slot) a finished record belongs to, and whether its start time named the row
+    (True) or its slot number did (False). Basalt's own "slot" field is only the lowest free index unless
+    /slots was read while the request ran, so a pool record can name another slot's row: its start time,
+    which the busy row carries as "started", names the row that really ran it. `resident` is the model the
+    record's /metrics lists (its engine.model) and `first_cards` the cards of that resident's
+    first-listed replica, the one /metrics reports: a record matched by its slot number belongs there,
+    never to another replica of the same resident or to another resident's rows."""
     t = r.get("time")
     if is_num(t) and t in start_slot:
-        return start_slot[t]
-    return r.get("slot")
+        own = start_slot[t]
+        if own[0] == resident:
+            return own, True
+    return (resident, first_cards, r.get("slot")), False
 
 
 def slot_last(rec):
@@ -752,6 +887,132 @@ def slot_last(rec):
         a = f"{max(0, min(100, round(acc / off * 100)))}%"
     return (" " * 8 + "last  " + cell(p, 5) + " in " + cell(c, 6) + " cached  ttft" + cell(t, 6)
             + " " + cell(o, 5) + " out " + cell(d, 6) + " tok/s  acc" + cell(a, 4))
+
+
+def row_resident(s):
+    """The model a /slots row belongs to: Basalt's co-resident "resident" tag (the alias of the model that
+    owns the slot), None when the row names none (older Basalt, co-resident off). The row's "model" field
+    is the model of the request running in it, null when idle, and never says who owns the row."""
+    n = s.get("resident") if isinstance(s, dict) else None
+    return n if isinstance(n, str) and n else None
+
+
+def row_cards(s):
+    """The row's "cards" as a tuple of ints, or None when the row names no usable list: a co-resident row's
+    cards tell apart the replicas of a pooled model, which share the resident and number their rows from 0
+    each. A bool, a number, a string, an empty list or a list holding a non-int is unknown."""
+    c = s.get("cards") if isinstance(s, dict) else None
+    if not isinstance(c, list) or not c:
+        return None
+    if any(isinstance(x, bool) or not isinstance(x, int) for x in c):
+        return None
+    return tuple(c)
+
+
+def row_key(s):
+    """The key a finished record must match this row on: (resident, cards, id). A pooled model's replicas
+    share the resident and repeat the row ids, so the cards tell them apart; a row naming no resident
+    (older Basalt, co-resident off) keeps the old id-only key."""
+    res = row_resident(s)
+    sid = s.get("id", 0) if isinstance(s, dict) else 0
+    return (None, None, sid) if res is None else (res, row_cards(s), sid)
+
+
+def model_groups(slots):
+    """The /slots rows split by the resident model each one belongs to, in first-seen order:
+    [(name or None, [rows])]. Basalt's co-resident option loads several models at once and tags every row
+    with the resident that owns it and its cards; an older Basalt (or co-resident off) names none, so every
+    row lands in one None group and the frame keeps its single slot section. Row ids repeat across models,
+    so a row belongs to its resident, never to its id."""
+    groups = []
+    for s in slots if isinstance(slots, list) else []:
+        n = row_resident(s)
+        for g in groups:
+            if g[0] == n:
+                g[1].append(s)
+                break
+        else:
+            groups.append((n, [s]))
+    return groups
+
+
+def _cut(text, room):
+    """text inside room columns, a "~" tail marking the cut: the frame's one way of fitting a long name."""
+    return text if len(text) <= room else (text[:max(room, 0) - 1] + "~" if room > 1 else text[:max(room, 0)])
+
+
+def join_names(names, room):
+    """`names` joined with " + " inside room columns: as many leading names as fit, then "+N" for the ones
+    that did not. One name alone too long for the room is cut with a "~" tail; with several names the first
+    gives way to its own "+N" rather than let the count disappear."""
+    names = list(names)
+    for k in range(len(names), 0, -1):
+        out = " + ".join(names[:k]) + (f" +{len(names) - k}" if k < len(names) else "")
+        if len(out) <= room:
+            return out
+    if len(names) > 1:
+        more = f" +{len(names) - 1}"
+        if room - len(more) > 0:   # the first name is cut to make room for the count
+            return _cut(names[0], room - len(more)) + more
+    return _cut(names[0], room) if names else ""
+
+
+def model_header(name, rows):
+    """One co-resident's line above its slots: the resident's name, its mode and the cards its rows sit on,
+    and how many of its slots are busy, e.g. "qwen4-35b-a3b  card 0  processing 1/4" or
+    "deepseek-v4.1-flash  split 0,1  processing 2/4". The mode is the rows' "gpu_mode" when one names it
+    ("single" is Basalt's name for the one-card form: it renders as "card N" / "cards a,b" and the word is
+    never printed), else the rows' cards say it: several distinct cards lists are a pool over their union,
+    one list of 2+ cards a split, one card a "card N", and nothing usable is shown as today. Inside 80
+    columns: the counts keep their columns, the name gives way but keeps at least 8 columns (cut with a
+    "~"), and a mode and cards list too long for what is left are cut to their first cards and a "+N"
+    for the rest."""
+    rows = rows if isinstance(rows, list) else []
+    lists = []   # the resident's distinct usable cards lists, in first-seen order
+    for r in rows:
+        c = row_cards(r)   # only a usable list of ints names cards: anything else is unknown
+        if c is not None and c not in lists:
+            lists.append(c)
+    cards = []   # the cards they cover, in order: the union of the lists
+    for c in lists:
+        for x in c:
+            if x not in cards:
+                cards.append(x)
+    mode = next((r.get("gpu_mode") for r in rows
+                 if isinstance(r, dict) and isinstance(r.get("gpu_mode"), str) and r.get("gpu_mode")),
+                None)
+    if mode is None and lists:
+        if len(lists) > 1:
+            mode = "pool"   # replicas on different cards lists: one model pooled over their union
+        elif len(lists[0]) > 1:
+            mode = "split"   # one list of 2+ cards: the model split across them
+    busy = sum(1 for r in rows if isinstance(r, dict) and r.get("is_processing"))
+    proc = f"processing {busy}/{len(rows)}"
+    if cards and (mode is None or mode == "single"):   # "single" is Basalt's name for the one-card form
+        part = (f"card {cards[0]}" if len(cards) == 1
+                else f"cards {','.join(str(c) for c in cards)}")
+    elif cards:
+        part = f"{mode} {','.join(str(c) for c in cards)}"
+    elif mode and mode != "single":   # a mode the rows name but no usable cards: the mode alone; never "single"
+        part = mode
+    else:
+        part = ""
+    full = (f"  {part}" if part else "") + f"  {proc}"
+    if len(name) + len(full) <= 80:   # the name, the mode and cards and the counts all fit: today's line
+        return name + full
+    name = _cut(name, max(8, 80 - len(full)))   # the counts keep their columns; the name keeps 8 columns
+    word = part.split(" ", 1)[0] if part else ""   # the mode, "card" or "cards": the word before the list
+    part = ""
+    if cards:
+        room = 80 - len(name) - len(proc) - 4   # what is left of the 80 columns for the cards part
+        for k in range(len(cards), 0, -1):   # the cards list gives way: first cards, then "+N"
+            cand = f"{word} {','.join(str(c) for c in cards[:k])}"
+            if k < len(cards):
+                cand += f" +{len(cards) - k}"
+            if len(cand) <= room:
+                part = cand
+                break
+    return name + (f"  {part}" if part else "") + f"  {proc}"
 
 
 def _fold(iv, done_s, cut):
@@ -921,29 +1182,111 @@ def render():
             if len(line) > 80:
                 line = line[:79] + "~"
         return line + hint
-    model, ctx = server_info()
+    model, ctx, models = server_info()
     try:
         slots = get("/slots")
     except Exception:
         slots = []
     slots = slots if isinstance(slots, list) else []   # a null body failed the read: render as idle
+    groups = model_groups(slots) if ENGINE == "basalt" else []   # co-resident: one group per resident
+    resident = len([g for g in groups if g[0]]) > 1   # two or more residents at once: a slot section each
+    cards_map = server_cards() if ENGINE == "basalt" else None   # /v1/cards read once per frame; None = unknown
     if ENGINE == "basalt":
         total_sample(slots, (eng or {}).get("requests"))   # --once frames sample too: a single one just measures nothing
+    named = [g[0] for g in groups if g[0]]   # the residents the slot rows name
+    res_blocks = {}   # the multi-resident view reads every resident's own /metrics?model= block once
+    if ENGINE == "basalt" and resident:
+        res_blocks = resident_blocks(named)
     if ctx is None and slots:
         ctx = slots[0].get("n_ctx")
+    corrected = None   # the single view's header corrected to a loaded resident: None = the router default
+    if ENGINE == "basalt" and cards_map:
+        loaded = card_residents(cards_map)   # the resident models the router holds, in card order
+        if not resident and loaded and model not in loaded:
+            # /v1/models' first entry is the router's default, not necessarily loaded: the header names
+            # the one resident the slot rows belong to when there is exactly one, else the first loaded
+            model = named[0] if len(named) == 1 and named[0] in loaded else loaded[0]
+            ctx = entry_ctx(models, model) or row_ctx(slots, model)   # its ctx, its slot row's as fallback
+            corrected = model   # the header names a resident that is not the default: its own facts follow
+        elif resident and not (isinstance(model, str) and model in named):
+            model = named[0]   # the default is not loaded: the ctx and the flags follow the first named
+            ctx = entry_ctx(models, named[0]) or row_ctx(slots, named[0])
 
     lines = []
-    head = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: {model}   ctx: {ctx if ctx else '-'}"
+    head_pre = f"{NAMES.get(ENGINE) or 'llama.cpp'} @ {BASE}   model: "
+    ctx_suf = f"   ctx: {ctx if ctx else '-'}"
+    shown = model
+    if resident:   # the header names every resident its slots belong to, shortened to stay inside 80 columns
+        names = [g[0] for g in groups if g[0]]
+        if isinstance(model, str) and model in names:
+            names.remove(model)   # the header's ctx and engine facts are this model's: it comes first
+            names.insert(0, model)
+            # the header's ctx is this model's own: its /v1/models entry's, else its own slot row's --
+            # never another resident's row's (the slots[0] fallback above may belong to one)
+            ctx = entry_ctx(models, model) or row_ctx(slots, model)
+            ctx_suf = f"   ctx: {ctx if ctx else '-'}"
+        room = 80 - len(head_pre) - len(ctx_suf)
+        # a long BASE can leave no room at all: the old header always printed the model, so the first
+        # resident's name prints whole and the frame's final 80-column cut is what fits it
+        shown = join_names(names, room) if room > 0 else names[0]
+    head = head_pre + shown + ctx_suf
     head_extra = ""   # Basalt/Maya engine extras on a second line, so the header fits 80 columns
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
+    own_blk = None   # the labelled resident's own block: the view's figures below are its
+    foreign = False  # the labelled model has no block of its own and the unqualified /metrics is another model's
+    lab = names[0] if resident else corrected   # the model the view is labelled with: None = the old single view
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
+        if resident:
+            # the label names the shown model, but the unqualified /metrics is the router's default:
+            # in this view the engine facts come from the labelled model's own block when it has one
+            blk = res_blocks.get(names[0])
+            own_blk = blk if isinstance(blk, dict) else None
+            if own_blk is not None:
+                # a block that names no dict engine names no engine fact at all, rather than keeping
+                # the default's (as the corrected path does)
+                oe = own_blk.get("engine")
+                e = oe if isinstance(oe, dict) else {}
+        elif corrected:
+            # the header names a loaded resident that is not the router's default, so every figure is
+            # that resident's own block's, read the way resident_blocks() reads them: when that read
+            # fails no version/quant/kv prints at all rather than the default's. The block feeds the
+            # Load line and the records below too: the view's figures are the resident's own
+            blk = resident_block(corrected)
+            own_blk = blk if isinstance(blk, dict) else None
+            if own_blk is not None:
+                res_blocks = {corrected: own_blk}
+            oe = (blk or {}).get("engine")
+            e = oe if isinstance(oe, dict) else {}
+        # the labelled model has no readable block of its own and the unqualified /metrics names another
+        # model: the Live line, the Prefill/Generate totals, the Load line and the records would fall back
+        # to that model's data, so they stay unknown; when it names the labelled model the unqualified
+        # block is that model's own data and the fallback stays
+        em = ((eng or {}).get("engine") or {}).get("model")
+        foreign = (own_blk is None and lab is not None
+                   and not (isinstance(em, str) and em == lab))
         mode, gpus = gpu_flags(model)
+        card_part = ""   # single-section view with no mode: the shown model's cards from /v1/cards
+        if not mode and not resident and cards_map:
+            names = {model} if isinstance(model, str) and model else set()
+            for g in groups:
+                if isinstance(g[0], str) and g[0]:   # the one resident's rows tag, when there is one
+                    names.add(g[0])
+            on = sorted(i for i, c in cards_map.items() if any(n in c["residents"] for n in names))
+            if on:
+                card_part = (f"card {on[0]}" if len(on) == 1
+                             else f"cards {','.join(str(c) for c in on)}")
         extra = ", ".join(x for x in [f"basalt {e['version']}" if e.get("version") else "",
                                       f"gpu-mode {mode}" if mode else "",
                                       f"GPUs {gpus}" if mode and gpus else "",
+                                      card_part,
                                       e.get("quant") or "", f"kv {e['kv']}" if e.get("kv") else ""] if x)
         head_extra = extra
+        if resident and extra:
+            # the multi-resident view: these figures are the shown model's, so the line says whose they
+            # are -- the header's first name keeps its columns, the extras give way
+            label = f"{names[0]}: "
+            head_extra = label + _cut(extra, 80 - 11 - len(label))
     elif ENGINE == "maya":
         e = (eng or {}).get("engine") or {}
         extra = ", ".join(x for x in [str(e.get("model_label") or ""), str(e.get("version") or ""),
@@ -953,8 +1296,13 @@ def render():
     if ENGINE in ("basalt", "maya"):   # static layout: the extras line stays, blank while nothing is known
         lines.append(f"           {head_extra}" if head_extra else "")
     lines.append("-" * 72)
-    lines.append(f"Load       processing: {num(m.get('requests_processing'))}   "
-                 f"queued: {num(m.get('requests_deferred'))}")
+    if foreign:   # the labelled model's own figures are unknown, not another model's from the unqualified /metrics
+        active = queued = None
+    elif ENGINE == "basalt" and res_blocks:
+        active, queued = resident_load(res_blocks)   # every resident's live figures added up
+    else:
+        active, queued = m.get("requests_processing"), m.get("requests_deferred")
+    lines.append(f"Load       processing: {num(active)}   queued: {num(queued)}")
     lv, state = {}, None   # Maya/Basalt live block, so the prefill/generate block below never depends on the one above
     if ENGINE == "maya":
         lv = (eng or {}).get("live") or {}
@@ -975,10 +1323,17 @@ def render():
             if ln:
                 lines.append(ln)
     elif ENGINE == "basalt":
-        lv = (eng or {}).get("live")
+        # the labelled view's live block is that resident's own: the unqualified /metrics is the router's
+        # default's, and only a resident with no block of its own falls back to it -- when that block is
+        # another model's, the live figures stay unknown
+        lv = ({} if foreign else (own_blk if own_blk is not None else (eng or {}))).get("live")
         lv = lv if isinstance(lv, dict) else {}
         state = lv.get("state")
-        busy = [r for r in slots if isinstance(r, dict) and r.get("is_processing")] if isinstance(slots, list) else []
+        # the labelled view's busy rows are the labelled model's own: another resident's rows are not
+        # its, and their counts must not mix into the Live line or the Generate in-flight count
+        busy = ([r for r in slots if isinstance(r, dict) and r.get("is_processing")
+                 and (lab is None or row_resident(r) == lab)]
+                if isinstance(slots, list) else [])
         row = busy[0] if len(busy) == 1 else {}   # the one running request's slot row; {} when several or none
         multi = len(busy) > 1   # live's tok_s sums every request, its phase/generated/elapsed are the newest one's only
         gen_all = sum(r["generated"] for r in busy if is_num(r.get("generated")))
@@ -1086,17 +1441,23 @@ def render():
             f"{maya_count(out)}{gsuf_k}",
             gsuf_k.lstrip(", ")]))
     elif ENGINE == "basalt":   # Basalt's live view shows all-slot totals it measures itself, not per-request sums
-        pl, pa = rate(m, "prompt_tokens_total", "prompt_seconds_total")
-        gl, ga = rate(m, "tokens_predicted_total", "tokens_predicted_seconds_total")
+        # the labelled view's counters are that resident's own totals: the unqualified /metrics is the
+        # router's default's, and only a resident with no block of its own falls back to it -- when that
+        # block is another model's, the totals stay unknown
+        fm = {} if foreign else (basalt_counters(own_blk) if own_blk is not None else m)
+        pl, pa = rate(fm, "prompt_tokens_total", "prompt_seconds_total")
+        gl, ga = rate(fm, "tokens_predicted_total", "tokens_predicted_seconds_total")
         if ONCE:   # one frame measures nothing: keep Basalt's own per-request avg, named for what it is
             p_avg, g_avg, a_lab = pa, ga, "avg/req"
         else:
             p_avg = TOT["pre_show"] / TOT["pre_s"] if TOT["pre_s"] > 0 else None
             g_avg = TOT["gen_show"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
             a_lab = "avg"
+            if foreign:   # TOT measures the unqualified /metrics' records, another model's here: no avg
+                p_avg = g_avg = None
         pre = "Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
-        p_tok = m.get('prompt_tokens_total')
-        p_cached = m.get('prompt_tokens_cached_total')
+        p_tok = fm.get('prompt_tokens_total')
+        p_cached = fm.get('prompt_tokens_cached_total')
         pre_base = pre + " "
         lines.append(pre_base + maya_counts(pre_base, [
             f"{num(p_tok)} tok, {num(p_cached)} cached{psuf}",
@@ -1110,7 +1471,7 @@ def render():
             psuf_k.lstrip(", ")]))
         gen_line = "Generate   " + fmt_rate(gl, g_avg, now=gnow, avg_label=a_lab)
         gen_base = gen_line + " "
-        g_tok = m.get('tokens_predicted_total')
+        g_tok = fm.get('tokens_predicted_total')
         # each form of the total is tried before the next one, with its in-flight count first: the total keeps
         # one form while requests come and go, and the count shows only when it fits beside that form
         lines.append(gen_base + maya_counts(gen_base, [
@@ -1139,7 +1500,7 @@ def render():
             lines.append(f"Draft (last req) accepted {acc}/{off}" + (f"  ({acc/off*100:.1f}%)" if off else ""))
         else:
             lines.append("Draft (last req) accepted -/-")   # static layout: never comes and goes
-        et = ((eng or {}).get("engine") or {}).get("expert_total")
+        et = e.get("expert_total")   # the view's engine block: the labelled resident's own when it has one
         if is_num(et) or PREV.get("experts"):   # routed experts: where their lookups were served;
             # static layout: once the line has shown for this target it stays, dashed on the frames
             # where Basalt clears its engine block while the engine restarts
@@ -1149,9 +1510,7 @@ def render():
             # (with lookups_s reset to 0), so only the busy rows' hit dicts count here
             hits = []
             if is_num(et):   # an engine reporting no expert_total has no routed experts to place
-                for row in slots:
-                    if not (isinstance(row, dict) and row.get("is_processing")):
-                        continue
+                for row in busy:   # the labelled model's busy rows only: another resident's hits are not its
                     h = row.get("hit")
                     if isinstance(h, dict) and all(is_num(h.get(k)) for k in ("vram", "peer", "cpu")):
                         hits.append(h)
@@ -1196,16 +1555,36 @@ def render():
                 gpu_list = None
     start_slot = {}
     if ENGINE == "basalt":
-        last_rec = PREV.setdefault("last_rec", {})   # each Basalt slot's newest finished-request record
-        start_slot = PREV.setdefault("start_slot", {})   # a request's start time -> the row that ran it
+        last_rec = PREV.setdefault("last_rec", {})   # each row's newest finished record: (resident, cards, id) -> record
+        start_slot = PREV.setdefault("start_slot", {})   # a request's start time -> the (resident, cards, id) that ran it
         for s in slots:   # learned while the row is still busy: the record only carries its start time
             t = s.get("started") if s.get("is_processing") else None
             if is_num(t):
-                start_slot[t] = s.get("id", 0)
+                start_slot[t] = row_key(s)
         while len(start_slot) > 64:   # the newest starts only: the map may not grow with the uptime
             del start_slot[min(start_slot)]
-    for s in slots:
+        em = ((eng or {}).get("engine") or {}).get("model")   # the model whose finished requests /metrics lists
+        # the corrected view's records are the corrected resident's own, not the unqualified /metrics':
+        # when it has no block of its own and the unqualified /metrics is another model's, no record is
+        # paired at all rather than the other model's requests with its rows. The multi-resident view
+        # keeps rec_res as the unqualified /metrics' model: its records pair with its own rows only
+        rec_res = False if (foreign and corrected) else (corrected if corrected else (
+            em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None))
+        # records belong only to that resident's rows; rows naming no resident keep the old id-only match
+        first_cards = next((row_key(s)[1] for s in slots if row_resident(s) == rec_res), None)
+        # /metrics reports the resident's first-listed replica: a record matched by slot number lands there
+        first_cards_of = {res: next((row_key(s)[1] for s in slots if row_resident(s) == res), None)
+                          for res in res_blocks}   # each block's own first-listed replica
+        given = set()   # keys that already took this frame's record: null-card replicas share one key
+    slot_rows = []   # (sub-header or "", row): a co-resident's rows under its own header, one section
+    for n, rows in (groups if resident else [(None, slots)]):   # otherwise today's single section, in order
+        hdr = model_header(n, rows) if n else ""
+        slot_rows.extend((hdr if i == 0 else "", s) for i, s in enumerate(rows))
+    for hdr, s in slot_rows:
+        if hdr:
+            lines.append(hdr)
         sid = s.get("id", 0)
+        rkey = row_key(s)   # records match the row on (resident, cards, id): replicas repeat resident and id
         n_ctx = s.get("n_ctx", 0) or 1
         state = "busy" if s.get("is_processing") else "idle"
         if ENGINE == "maya":
@@ -1222,8 +1601,12 @@ def render():
             used = s.get("ctx_used", 0)
             cap = n_ctx if is_num(n_ctx) else 0.0
             frac = min(max(0.0, used), n_ctx) / n_ctx if is_num(used) and is_num(n_ctx) and n_ctx > 0 else 0.0
-            c = s.get("card") if gpu_label else None
-            g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
+            cards = row_cards(s) if rkey[0] is not None else None   # only a co-resident row's cards label its slot
+            if gpu_label and cards is not None:
+                g = str(cards[0]) if len(cards) == 1 else ",".join(str(c) for c in cards)
+            else:
+                c = s.get("card") if gpu_label else None
+                g = "?" if c is None else (gpu_list[c] if gpu_list is not None and 0 <= c < len(gpu_list) else c)
             prefix = f"Slot {sid} GPU {g}  " if gpu_label else f"Slot {sid}".ljust(14)
             live = ""
             if word == "decode":   # clamped into their columns: a huge or unusable value dashes, never runs
@@ -1238,14 +1621,28 @@ def render():
             lines.append(f"{prefix}{word:<7} {k_field(used, cap)}/{ctx} "
                          f"{bar_bare(frac, 16)}{live}".rstrip())
             recs = (eng or {}).get("requests")
-            rec = next((r for r in (recs if isinstance(recs, list) else []) if isinstance(r, dict)
-                        and rec_owner(r, start_slot) == sid), None)
+            row_rec_res, row_first_cards = rec_res, first_cards   # the shown model's block, by default
+            if rkey[0] in res_blocks:
+                # the row's resident has its own block: its finished requests are that resident's alone
+                recs = res_blocks[rkey[0]].get("requests")
+                row_rec_res, row_first_cards = rkey[0], first_cards_of[rkey[0]]
+            rec = None
+            for r in (recs if isinstance(recs, list) else []):
+                if not isinstance(r, dict):
+                    continue
+                own, by_time = rec_owner(r, start_slot, row_rec_res, row_first_cards)
+                if own == rkey and (by_time or rkey[0] is None or rkey not in given):
+                    rec = r   # a record matched by slot number shows on the first row of its key only
+                    break
             held = rec   # a record listed now is shown now, whatever the row's id is made of
             if isinstance(sid, (bool, int, float, str)):   # an unusable id cannot index the holds
                 if rec is not None:
-                    last_rec[sid] = rec   # the record may drop out of /metrics while the slot rests: hold it
+                    last_rec[rkey] = rec   # the record may drop out of /metrics while the slot rests: hold it
+                    given.add(rkey)   # replicas sharing the key: the record is this row's, this frame
                 else:
-                    held = last_rec.get(sid)
+                    held = last_rec.get(rkey) if rkey[0] is None or rkey not in given else None
+                    if held is not None:
+                        given.add(rkey)   # the held record belongs to the first row of the key the same way
             detail = slot_last(held)
             if not ONCE and sys.stdout.isatty():
                 detail = "\033[2m" + detail + "\033[0m"   # the last request is history: dim it
@@ -1265,7 +1662,7 @@ def render():
         prefix = f"Slot {sid}     "
         lines.append(f"{prefix}{state:<5} ctx {used:>7}/{n_ctx}  {bar(used / n_ctx, 20)}{live}")
 
-    lines.extend(gpu(gpu_indices()).splitlines())
+    lines.extend(gpu(gpu_indices(cards_map), cards_map).splitlines())
     lines.append("-" * 72)
     # Maya's avg covers only the requests its list holds, not the server's whole uptime; the whole footer stays
     # inside 80 columns
