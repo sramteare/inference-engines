@@ -125,9 +125,9 @@ def prom_metrics(path):
     return out
 
 
-def basalt_metrics():
-    """Basalt's JSON /metrics mapped onto the llama.cpp counter names."""
-    j = get("/metrics")
+def basalt_counters(j):
+    """One Basalt /metrics block -- the unqualified one or a resident's own -- mapped onto the llama.cpp
+    counter names; a block that is not a dict names no counter."""
     j = j if isinstance(j, dict) else {}   # tolerate a malformed body: keep only dict blocks
     t, live = j.get("totals"), j.get("live")
     t, live = t if isinstance(t, dict) else {}, live if isinstance(live, dict) else {}
@@ -148,7 +148,13 @@ def basalt_metrics():
         m["requests_processing"] = slots["active"]
     if live.get("queued") is not None:
         m["requests_deferred"] = live["queued"]
-    return m, j
+    return m
+
+
+def basalt_metrics():
+    """Basalt's JSON /metrics mapped onto the llama.cpp counter names."""
+    j = get("/metrics")
+    return basalt_counters(j), j if isinstance(j, dict) else {}
 
 
 def metrics():
@@ -173,17 +179,24 @@ def metrics():
     return prom_metrics("/metrics"), None
 
 
+def resident_block(name):
+    """One resident's own Basalt /metrics?model= block, read the way resident_blocks() reads them:
+    None when the read fails or the body is not a dict."""
+    try:
+        b = get("/metrics?model=" + urllib.parse.quote(name, safe=""))
+    except Exception:
+        return None
+    return b if isinstance(b, dict) else None
+
+
 def resident_blocks(names):
     """Each named resident's own Basalt /metrics?model= block -- that resident's engine, live, requests
     and totals -- as {name: block}; a failed or non-dict answer leaves the resident out, and its rows
     fall back to the shown model's block. Only the multi-resident view fetches them."""
     out = {}
     for name in names:
-        try:
-            b = get("/metrics?model=" + urllib.parse.quote(name, safe=""))
-        except Exception:
-            continue
-        if isinstance(b, dict):
+        b = resident_block(name)
+        if b is not None:
             out[name] = b
     return out
 
@@ -1186,6 +1199,7 @@ def render():
         res_blocks = resident_blocks(named)
     if ctx is None and slots:
         ctx = slots[0].get("n_ctx")
+    corrected = None   # the single view's header corrected to a loaded resident: None = the router default
     if ENGINE == "basalt" and cards_map:
         loaded = card_residents(cards_map)   # the resident models the router holds, in card order
         if not resident and loaded and model not in loaded:
@@ -1193,6 +1207,7 @@ def render():
             # the one resident the slot rows belong to when there is exactly one, else the first loaded
             model = named[0] if len(named) == 1 and named[0] in loaded else loaded[0]
             ctx = entry_ctx(models, model) or row_ctx(slots, model)   # its ctx, its slot row's as fallback
+            corrected = model   # the header names a resident that is not the default: its own facts follow
         elif resident and not (isinstance(model, str) and model in named):
             model = named[0]   # the default is not loaded: the ctx and the flags follow the first named
             ctx = entry_ctx(models, named[0]) or row_ctx(slots, named[0])
@@ -1203,9 +1218,13 @@ def render():
     shown = model
     if resident:   # the header names every resident its slots belong to, shortened to stay inside 80 columns
         names = [g[0] for g in groups if g[0]]
-        if cards_map and isinstance(model, str) and model in names:
+        if isinstance(model, str) and model in names:
             names.remove(model)   # the header's ctx and engine facts are this model's: it comes first
             names.insert(0, model)
+            # the header's ctx is this model's own: its /v1/models entry's, else its own slot row's --
+            # never another resident's row's (the slots[0] fallback above may belong to one)
+            ctx = entry_ctx(models, model) or row_ctx(slots, model)
+            ctx_suf = f"   ctx: {ctx if ctx else '-'}"
         room = 80 - len(head_pre) - len(ctx_suf)
         # a long BASE can leave no room at all: the old header always printed the model, so the first
         # resident's name prints whole and the frame's final 80-column cut is what fits it
@@ -1213,14 +1232,31 @@ def render():
     head = head_pre + shown + ctx_suf
     head_extra = ""   # Basalt/Maya engine extras on a second line, so the header fits 80 columns
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
+    own_blk = None   # the labelled resident's own block: the view's figures below are its
+    lab = names[0] if resident else corrected   # the model the view is labelled with: None = the old single view
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
         if resident:
             # the label names the shown model, but the unqualified /metrics is the router's default:
             # in this view the engine facts come from the labelled model's own block when it has one
             blk = res_blocks.get(names[0])
-            if isinstance(blk, dict) and isinstance(blk.get("engine"), dict):
-                e = blk["engine"]
+            own_blk = blk if isinstance(blk, dict) else None
+            if own_blk is not None:
+                # a block that names no dict engine names no engine fact at all, rather than keeping
+                # the default's (as the corrected path does)
+                oe = own_blk.get("engine")
+                e = oe if isinstance(oe, dict) else {}
+        elif corrected:
+            # the header names a loaded resident that is not the router's default, so every figure is
+            # that resident's own block's, read the way resident_blocks() reads them: when that read
+            # fails no version/quant/kv prints at all rather than the default's. The block feeds the
+            # Load line and the records below too: the view's figures are the resident's own
+            blk = resident_block(corrected)
+            own_blk = blk if isinstance(blk, dict) else None
+            if own_blk is not None:
+                res_blocks = {corrected: own_blk}
+            oe = (blk or {}).get("engine")
+            e = oe if isinstance(oe, dict) else {}
         mode, gpus = gpu_flags(model)
         card_part = ""   # single-section view with no mode: the shown model's cards from /v1/cards
         if not mode and not resident and cards_map:
@@ -1277,10 +1313,16 @@ def render():
             if ln:
                 lines.append(ln)
     elif ENGINE == "basalt":
-        lv = (eng or {}).get("live")
+        # the labelled view's live block is that resident's own: the unqualified /metrics is the router's
+        # default's, and only a resident with no block of its own falls back to it
+        lv = (own_blk if own_blk is not None else (eng or {})).get("live")
         lv = lv if isinstance(lv, dict) else {}
         state = lv.get("state")
-        busy = [r for r in slots if isinstance(r, dict) and r.get("is_processing")] if isinstance(slots, list) else []
+        # the labelled view's busy rows are the labelled model's own: another resident's rows are not
+        # its, and their counts must not mix into the Live line or the Generate in-flight count
+        busy = ([r for r in slots if isinstance(r, dict) and r.get("is_processing")
+                 and (lab is None or row_resident(r) == lab)]
+                if isinstance(slots, list) else [])
         row = busy[0] if len(busy) == 1 else {}   # the one running request's slot row; {} when several or none
         multi = len(busy) > 1   # live's tok_s sums every request, its phase/generated/elapsed are the newest one's only
         gen_all = sum(r["generated"] for r in busy if is_num(r.get("generated")))
@@ -1388,8 +1430,11 @@ def render():
             f"{maya_count(out)}{gsuf_k}",
             gsuf_k.lstrip(", ")]))
     elif ENGINE == "basalt":   # Basalt's live view shows all-slot totals it measures itself, not per-request sums
-        pl, pa = rate(m, "prompt_tokens_total", "prompt_seconds_total")
-        gl, ga = rate(m, "tokens_predicted_total", "tokens_predicted_seconds_total")
+        # the labelled view's counters are that resident's own totals: the unqualified /metrics is the
+        # router's default's, and only a resident with no block of its own falls back to it
+        fm = basalt_counters(own_blk) if own_blk is not None else m
+        pl, pa = rate(fm, "prompt_tokens_total", "prompt_seconds_total")
+        gl, ga = rate(fm, "tokens_predicted_total", "tokens_predicted_seconds_total")
         if ONCE:   # one frame measures nothing: keep Basalt's own per-request avg, named for what it is
             p_avg, g_avg, a_lab = pa, ga, "avg/req"
         else:
@@ -1397,8 +1442,8 @@ def render():
             g_avg = TOT["gen_show"] / TOT["gen_s"] if TOT["gen_s"] >= 1 else None
             a_lab = "avg"
         pre = "Prefill    " + fmt_rate(pl, p_avg, now=pnow, avg_label=a_lab)
-        p_tok = m.get('prompt_tokens_total')
-        p_cached = m.get('prompt_tokens_cached_total')
+        p_tok = fm.get('prompt_tokens_total')
+        p_cached = fm.get('prompt_tokens_cached_total')
         pre_base = pre + " "
         lines.append(pre_base + maya_counts(pre_base, [
             f"{num(p_tok)} tok, {num(p_cached)} cached{psuf}",
@@ -1412,7 +1457,7 @@ def render():
             psuf_k.lstrip(", ")]))
         gen_line = "Generate   " + fmt_rate(gl, g_avg, now=gnow, avg_label=a_lab)
         gen_base = gen_line + " "
-        g_tok = m.get('tokens_predicted_total')
+        g_tok = fm.get('tokens_predicted_total')
         # each form of the total is tried before the next one, with its in-flight count first: the total keeps
         # one form while requests come and go, and the count shows only when it fits beside that form
         lines.append(gen_base + maya_counts(gen_base, [
@@ -1441,7 +1486,7 @@ def render():
             lines.append(f"Draft (last req) accepted {acc}/{off}" + (f"  ({acc/off*100:.1f}%)" if off else ""))
         else:
             lines.append("Draft (last req) accepted -/-")   # static layout: never comes and goes
-        et = ((eng or {}).get("engine") or {}).get("expert_total")
+        et = e.get("expert_total")   # the view's engine block: the labelled resident's own when it has one
         if is_num(et) or PREV.get("experts"):   # routed experts: where their lookups were served;
             # static layout: once the line has shown for this target it stays, dashed on the frames
             # where Basalt clears its engine block while the engine restarts
@@ -1451,9 +1496,7 @@ def render():
             # (with lookups_s reset to 0), so only the busy rows' hit dicts count here
             hits = []
             if is_num(et):   # an engine reporting no expert_total has no routed experts to place
-                for row in slots:
-                    if not (isinstance(row, dict) and row.get("is_processing")):
-                        continue
+                for row in busy:   # the labelled model's busy rows only: another resident's hits are not its
                     h = row.get("hit")
                     if isinstance(h, dict) and all(is_num(h.get(k)) for k in ("vram", "peer", "cpu")):
                         hits.append(h)
@@ -1507,7 +1550,9 @@ def render():
         while len(start_slot) > 64:   # the newest starts only: the map may not grow with the uptime
             del start_slot[min(start_slot)]
         em = ((eng or {}).get("engine") or {}).get("model")   # the model whose finished requests /metrics lists
-        rec_res = em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None
+        # the corrected view's records are the corrected resident's own, not the unqualified /metrics'
+        rec_res = corrected if corrected else (
+            em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None)
         # records belong only to that resident's rows; rows naming no resident keep the old id-only match
         first_cards = next((row_key(s)[1] for s in slots if row_resident(s) == rec_res), None)
         # /metrics reports the resident's first-listed replica: a record matched by slot number lands there
