@@ -3695,6 +3695,63 @@ class LlmStatsResidentMetricsTest(unittest.TestCase):
         mod = self.load("llm_stats_labelled_no_engine", no_engine)
         self.assertEqual(mod.render().splitlines()[1], "")
 
+    def test_a_corrected_view_whose_resident_has_no_block_of_its_own_shows_no_figures_of_the_default(self):
+        # the corrected resident's /metrics?model= fails (the bodies do not carry it, like a 500) and the
+        # unqualified /metrics is the default's, another model's: the Live line, the Load line, the
+        # Prefill/Generate totals and the records stay unknown rather than falling back to it -- its
+        # "unloaded", its 3/1 load, its 999 totals and its 777 record must not show under the resident
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 524288}}]},
+            "/v1/cards": {"cards": [{"card": 0, "free_mib": 100, "reserved_by": None,
+                                      "residents": [self.QWEN38]}]},
+            "/metrics": {"engine": {"model": self.QWEN},
+                         "live": {"state": "unloaded", "slots": {"active": 3}, "queued": 1},
+                         "requests": [{"slot": 0, "time": 800.0, "ttft_s": 0.5, "duration_s": 2.0,
+                                       "output_tokens": 777}],
+                         "totals": {"requests": 1, "prompt": 999, "reused": 0, "written": 999,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/slots": [self.row(self.QWEN38, [0], 262144)],
+        }
+        mod = self.load("llm_stats_corrected_foreign", bodies)
+        out = mod.render()
+        self.assertTrue(out.startswith("Basalt @ http://127.0.0.1:8123   model: " + self.QWEN38), out)
+        self.assertEqual(live_line(out), "Live       -")             # not the default's "unloaded"
+        self.assertIn("Load       processing: -   queued: -", out)   # not the default's 3/1
+        self.assertEqual(rate_counts(out), (None, None, None))       # not the default's 999/999
+        self.assertNotIn("999 tok", out)
+        self.assertNotIn("777 out", out)                             # its record pairs with no row
+
+    def test_a_multi_view_whose_labelled_model_has_no_block_of_its_own_shows_no_figures_of_the_default(self):
+        # names[0]'s /metrics?model= fails (the bodies do not carry it, like a 500) and the unqualified
+        # /metrics is the router default Z's, another model's: the Live line, the Load line, the
+        # Prefill/Generate totals and the records stay unknown -- Z's "unloaded", its 5/2 load, its 999
+        # totals and its 777 record must not show under QWEN's label, and the other resident's readable
+        # block does not stand in for the labelled model's
+        Z = "zephyr-7b-default"
+        bodies = {
+            "/v1/models": {"data": [{"id": self.QWEN, "meta": {"n_ctx": 131072}},
+                                    {"id": self.DEEPSEEK, "meta": {"n_ctx": 262144}}]},
+            "/metrics": {"engine": {"model": Z},
+                         "live": {"state": "unloaded", "slots": {"active": 5}, "queued": 2},
+                         "requests": [{"slot": 0, "time": 800.0, "ttft_s": 0.5, "duration_s": 2.0,
+                                       "output_tokens": 777}],
+                         "totals": {"requests": 1, "prompt": 999, "reused": 0, "written": 999,
+                                    "prompt_ms": 1000.0, "decode_ms": 1000.0}},
+            "/metrics?model=" + self.DEEPSEEK:
+                {"engine": {"model": self.DEEPSEEK},
+                 "live": {"state": "idle", "slots": {"active": 1}, "queued": 0},
+                 "requests": [], "totals": {}},
+            "/slots": [self.row(self.QWEN, [0], 131072), self.row(self.DEEPSEEK, [1], 262144)],
+        }
+        mod = self.load("llm_stats_multi_foreign", bodies)
+        out = mod.render()
+        self.assertTrue(out.startswith("Basalt @ http://127.0.0.1:8123   model: " + self.QWEN), out)
+        self.assertEqual(live_line(out), "Live       -")             # not Z's "unloaded"
+        self.assertIn("Load       processing: -   queued: -", out)   # not Z's 5/2, nor DEEPSEEK's 1/0
+        self.assertEqual(rate_counts(out), (None, None, None))       # not Z's 999/999
+        self.assertNotIn("999 tok", out)
+        self.assertNotIn("777 out", out)                             # Z's record pairs with no row
+
     def test_a_single_resident_frame_is_byte_identical(self):
         # one resident: the frame never asks for /metrics?model= -- the stub's ?model= block carries
         # different figures and a record on purpose, so a stray fetch would change this golden

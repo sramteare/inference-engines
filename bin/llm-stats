@@ -1233,6 +1233,7 @@ def render():
     head_extra = ""   # Basalt/Maya engine extras on a second line, so the header fits 80 columns
     gpus = None   # basalt pool: the --gpu list of the engine cmdline, kept for the slot labels below
     own_blk = None   # the labelled resident's own block: the view's figures below are its
+    foreign = False  # the labelled model has no block of its own and the unqualified /metrics is another model's
     lab = names[0] if resident else corrected   # the model the view is labelled with: None = the old single view
     if ENGINE == "basalt":
         e = (eng or {}).get("engine") or {}
@@ -1257,6 +1258,13 @@ def render():
                 res_blocks = {corrected: own_blk}
             oe = (blk or {}).get("engine")
             e = oe if isinstance(oe, dict) else {}
+        # the labelled model has no readable block of its own and the unqualified /metrics names another
+        # model: the Live line, the Prefill/Generate totals, the Load line and the records would fall back
+        # to that model's data, so they stay unknown; when it names the labelled model the unqualified
+        # block is that model's own data and the fallback stays
+        em = ((eng or {}).get("engine") or {}).get("model")
+        foreign = (own_blk is None and lab is not None
+                   and not (isinstance(em, str) and em == lab))
         mode, gpus = gpu_flags(model)
         card_part = ""   # single-section view with no mode: the shown model's cards from /v1/cards
         if not mode and not resident and cards_map:
@@ -1288,7 +1296,9 @@ def render():
     if ENGINE in ("basalt", "maya"):   # static layout: the extras line stays, blank while nothing is known
         lines.append(f"           {head_extra}" if head_extra else "")
     lines.append("-" * 72)
-    if ENGINE == "basalt" and res_blocks:
+    if foreign:   # the labelled model's own figures are unknown, not another model's from the unqualified /metrics
+        active = queued = None
+    elif ENGINE == "basalt" and res_blocks:
         active, queued = resident_load(res_blocks)   # every resident's live figures added up
     else:
         active, queued = m.get("requests_processing"), m.get("requests_deferred")
@@ -1314,8 +1324,9 @@ def render():
                 lines.append(ln)
     elif ENGINE == "basalt":
         # the labelled view's live block is that resident's own: the unqualified /metrics is the router's
-        # default's, and only a resident with no block of its own falls back to it
-        lv = (own_blk if own_blk is not None else (eng or {})).get("live")
+        # default's, and only a resident with no block of its own falls back to it -- when that block is
+        # another model's, the live figures stay unknown
+        lv = ({} if foreign else (own_blk if own_blk is not None else (eng or {}))).get("live")
         lv = lv if isinstance(lv, dict) else {}
         state = lv.get("state")
         # the labelled view's busy rows are the labelled model's own: another resident's rows are not
@@ -1431,8 +1442,9 @@ def render():
             gsuf_k.lstrip(", ")]))
     elif ENGINE == "basalt":   # Basalt's live view shows all-slot totals it measures itself, not per-request sums
         # the labelled view's counters are that resident's own totals: the unqualified /metrics is the
-        # router's default's, and only a resident with no block of its own falls back to it
-        fm = basalt_counters(own_blk) if own_blk is not None else m
+        # router's default's, and only a resident with no block of its own falls back to it -- when that
+        # block is another model's, the totals stay unknown
+        fm = {} if foreign else (basalt_counters(own_blk) if own_blk is not None else m)
         pl, pa = rate(fm, "prompt_tokens_total", "prompt_seconds_total")
         gl, ga = rate(fm, "tokens_predicted_total", "tokens_predicted_seconds_total")
         if ONCE:   # one frame measures nothing: keep Basalt's own per-request avg, named for what it is
@@ -1550,9 +1562,12 @@ def render():
         while len(start_slot) > 64:   # the newest starts only: the map may not grow with the uptime
             del start_slot[min(start_slot)]
         em = ((eng or {}).get("engine") or {}).get("model")   # the model whose finished requests /metrics lists
-        # the corrected view's records are the corrected resident's own, not the unqualified /metrics'
-        rec_res = corrected if corrected else (
-            em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None)
+        # the corrected view's records are the corrected resident's own, not the unqualified /metrics':
+        # when it has no block of its own and the unqualified /metrics is another model's, no record is
+        # paired at all rather than the other model's requests with its rows. The multi-resident view
+        # keeps rec_res as the unqualified /metrics' model: its records pair with its own rows only
+        rec_res = False if (foreign and corrected) else (corrected if corrected else (
+            em if isinstance(em, str) and em and any(row_resident(s) for s in slots) else None))
         # records belong only to that resident's rows; rows naming no resident keep the old id-only match
         first_cards = next((row_key(s)[1] for s in slots if row_resident(s) == rec_res), None)
         # /metrics reports the resident's first-listed replica: a record matched by slot number lands there
