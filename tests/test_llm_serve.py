@@ -2820,7 +2820,8 @@ class LlmServeGpuWaitTest(unittest.TestCase):
 
 
 class LlmServeStatsTest(unittest.TestCase):
-    """--stats passes every --port it is given, in order, on to llm-stats."""
+    """--stats passes every --port it is given, in order, on to llm-stats -
+    plus any Basalt server the probe finds on the known localhost ports."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="llm-serve-stats-"))
@@ -2997,6 +2998,86 @@ class LlmServeStatsTest(unittest.TestCase):
             script.append(f"{guard}printf '%s\\n' '{line}'")
         (self.stub_bin / "ss").write_text("\n".join(script) + "\n")
 
+    def stub_ss_filtered(self, *specs):
+        # Like stub_ss, but it honours the "sport = :N" filter the probe passes,
+        # the way the real ss does: a filtered query prints only that port's
+        # line, an unfiltered one every line.
+        script = ["#!/bin/sh", 'want=""', 'for a in "$@"; do',
+                  '  case "$a" in "sport = :"*) want="${a#"sport = :"}" ;;',
+                  '  esac', 'done']
+        for port, pid in specs:
+            line = (f'LISTEN 0 256 127.0.0.1:{port} 0.0.0.0:* '
+                    f'users:(("python",pid={pid},fd=3))')
+            script.append(f'if [ -z "$want" ] || [ "$want" = "{port}" ]; then')
+            script.append(f"  printf '%s\\n' '{line}'")
+            script.append("fi")
+        ss = self.stub_bin / "ss"
+        ss.write_text("\n".join(script) + "\n")
+        ss.chmod(0o755)
+
+    def stub_ss_multi(self, port, *pids):
+        # One LISTEN line naming several pids, like a forked listener that kept
+        # the same socket open in each child: the users:(...) block carries one
+        # pid= entry per pid. Honours the "sport = :N" filter like
+        # stub_ss_filtered, and chmods the stub so it never rides on a previous
+        # file's mode.
+        users = ",".join(f'("python",pid={pid},fd={3 + i})'
+                         for i, pid in enumerate(pids))
+        line = (f'LISTEN 0 256 127.0.0.1:{port} 0.0.0.0:* '
+                f'users:({users})')
+        script = ["#!/bin/sh", 'want=""', 'for a in "$@"; do',
+                  '  case "$a" in "sport = :"*) want="${a#"sport = :"}" ;;',
+                  '  esac', 'done',
+                  f'if [ -z "$want" ] || [ "$want" = "{port}" ]; then',
+                  f"  printf '%s\\n' '{line}'",
+                  "fi"]
+        ss = self.stub_bin / "ss"
+        ss.write_text("\n".join(script) + "\n")
+        ss.chmod(0o755)
+
+    def stub_curl(self, *basalt_ports):
+        # Rewrite the stub `curl` so it answers a Basalt /v1/status only on
+        # these ports and fails everywhere else: the probe's GETs never reach
+        # the real machine, whose 8000/8020 may hold live basalt servers.
+        script = ["#!/bin/sh", 'case "$*" in']
+        for port in basalt_ports:
+            script.append(f"  *127.0.0.1:{port}/v1/status*)")
+            script.append("    printf '%s' '{\"service\": \"basalt\", \"model\": \"qwen4-35b-a3b\"}' ;;")
+        script.append("  *) exit 1 ;;")
+        script.append("esac")
+        curl = self.stub_bin / "curl"
+        curl.write_text("\n".join(script) + "\n")
+        curl.chmod(0o755)
+
+    def stub_flowtilla_curl(self, port):
+        # The stub `curl` answers the four endpoints a live Flowtilla answers
+        # on this port - /v1/status as basalt, /v1/models with four ids, /props
+        # naming the loaded one, /v1/cards with its two residents - and fails
+        # everywhere else: no GET of the probe or of --status ever reaches the
+        # real machine, whose :8000 may hold a live server.
+        models = json.dumps({"object": "list", "data": [
+            {"id": "qwen4-35b-a3b", "status": {"value": "loaded"}},
+            {"id": "deepseek-v4.1-flash", "status": {"value": "loaded"}},
+            {"id": "qwen3.8-flash-next", "status": {"value": "unloaded"}},
+            {"id": "qwen3.8-flash-next-vision", "status": {"value": "unloaded"}}]})
+        cards = json.dumps({"cards": [
+            {"card": 0, "residents": ["qwen4-35b-a3b"], "reserved_by": None},
+            {"card": 1, "residents": ["deepseek-v4.1-flash"], "reserved_by": None}]})
+        script = ["#!/bin/sh", 'case "$*" in']
+        script.append(f"  *127.0.0.1:{port}/v1/status*)")
+        script.append("    printf '%s' '{\"service\": \"basalt\", \"model\": \"qwen4-35b-a3b\"}' ;;")
+        script.append(f"  *127.0.0.1:{port}/v1/models*)")
+        script.append(f"    printf '%s' '{models}' ;;")
+        script.append(f"  *127.0.0.1:{port}/props*)")
+        script.append("    printf '%s' '{\"model_alias\": \"qwen4-35b-a3b\"}' ;;")
+        script.append(f"  *127.0.0.1:{port}/v1/cards*)")
+        script.append(f"    printf '%s' '{cards}' ;;")
+        script.append("  *) exit 1 ;;")
+        script.append("esac")
+        curl = self.stub_bin / "curl"
+        curl.write_text("\n".join(script) + "\n")
+        curl.chmod(0o755)
+
     def fake_listener(self, port, argv0, *args):
         # A process running with argv[0] replaced by argv0 and args following it,
         # like a real server started under its own name; the stub `ss` claims the
@@ -3124,6 +3205,76 @@ class LlmServeStatsTest(unittest.TestCase):
         self.fake_listener(9314, "/x/bin/basalt-helper")
         self.assertEqual(self.run_ports(), [])
 
+    def test_ports_adds_a_basalt_server_outside_llm_serve(self):
+        # The Flowtilla canary: basalt under systemd on :8020, so no pid file,
+        # and its listener is named `flowtilla`, not one of the server binaries
+        # find_servers knows. The probe adds it from its /v1/status answer,
+        # with the pid its listener reports.
+        pid = self.fake_listener(8020, "flowtilla", "--config", "canary.json", "--port", "8020")
+        self.stub_curl(8020)
+        self.assertEqual(self.run_ports(), [f"8020 {pid}"])
+
+    def test_stats_adds_the_canary_after_the_router(self):
+        # The real shape: the router has a pid file, the canary does not and
+        # answers as basalt on :8020. --stats passes both ports on, the router
+        # first, and still asks for the rediscover.
+        self.fake_server(8000)
+        pid = self.fake_listener(8020, "flowtilla", "--port", "8020")
+        self.stub_curl(8020)
+        self.assertEqual(self.run_stats("--once"),
+                         ["--port", "8000", "--port", "8020",
+                          "--rediscover", str(self.bin / "llm-serve"), "--once"])
+
+    def test_probe_keeps_the_router_port_before_the_canary(self):
+        # Both Basalt servers outside llm-serve: the probe walks its known
+        # ports ascending, so :8000 stays ahead of the canary's :8020.
+        pid8 = self.fake_listener(8000, "flowtilla-router")
+        pid2 = self.fake_listener(8020, "flowtilla")
+        self.stub_ss_filtered((8000, pid8), (8020, pid2))
+        self.stub_curl(8000, 8020)
+        self.assertEqual(self.run_ports(), [f"8000 {pid8}", f"8020 {pid2}"])
+
+    def test_probe_ignores_a_port_that_does_not_answer_basalt(self):
+        # A known port whose /v1/status is not a basalt answer is not a Basalt
+        # server and is not added.
+        self.fake_listener(8020, "flowtilla")
+        curl = self.stub_bin / "curl"
+        curl.write_text("#!/bin/sh\nprintf '%s' '{\"object\": \"list\", \"data\": []}'\n")
+        curl.chmod(0o755)
+        self.assertEqual(self.run_ports(), [])
+
+    def test_probe_reports_zero_when_the_listener_pid_cannot_be_read(self):
+        # ss names no pid for a listener it cannot inspect (another user's
+        # process): the port still answers as basalt, so it is listed with 0.
+        line = 'LISTEN 0 128 127.0.0.1:8020 0.0.0.0:* users:(("flowtilla",fd=18))'
+        (self.stub_bin / "ss").write_text(f"#!/bin/sh\nprintf '%s\\n' '{line}'\n")
+        self.stub_curl(8020)
+        self.assertEqual(self.run_ports(), ["8020 0"])
+
+    def test_stats_port_flag_never_probes_the_canary(self):
+        # --port N is filtered mode: no discovery of any kind runs, so a canary
+        # answering on its known port is not added beside the one port asked for.
+        self.fake_listener(8020, "flowtilla", "--port", "8020")
+        self.stub_curl(8020)
+        self.assertEqual(self.run_stats("--port", "9000"), ["--port", "9000"])
+
+    def test_probe_does_not_repeat_a_port_find_servers_lists(self):
+        # The router found by its listening socket is listed once: the probe
+        # skips a port it already has, even when that port answers as basalt.
+        pid = self.fake_listener(8000, "llama-server")
+        self.stub_curl(8000, 8020)
+        self.assertEqual(self.run_ports(), [f"8000 {pid}"])
+
+    def test_probe_keeps_a_high_port_server_find_servers_lists(self):
+        # A stray server on a high port - where this suite's own fake listeners
+        # live - stays find_servers' to list: the probe neither hides it nor
+        # mistakes it for the canary; the probed canary joins after it.
+        pid_hi = self.fake_listener(9316, "llama-server")
+        pid_can = self.fake_listener(8020, "flowtilla")
+        self.stub_ss_filtered((9316, pid_hi), (8020, pid_can))
+        self.stub_curl(8020)
+        self.assertEqual(self.run_ports(), [f"9316 {pid_hi}", f"8020 {pid_can}"])
+
     def test_status_names_the_router_profile(self):
         # A router holds both models, so its config name is what tells the profiles
         # apart: the one model id a server answers /v1/models with must not turn it
@@ -3196,6 +3347,44 @@ class LlmServeStatsTest(unittest.TestCase):
             env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
                  "HOME": str(self.tmp / "home"),
                  "LOG_DIR": str(self.logs)})
+
+    def run_status_all(self):
+        # --status with no port: the unfiltered run, probe included.
+        return subprocess.run(
+            [str(self.bin / "llm-serve"), "--status"],
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": f"{self.stub_bin}{os.pathsep}{os.environ['PATH']}",
+                 "HOME": str(self.tmp / "home"),
+                 "LOG_DIR": str(self.logs)})
+
+    def assert_flowtilla_status(self, out, port=8000):
+        # The Done-when line: the Flowtilla server on :port is listed as a
+        # Basalt router with the residents /v1/cards names, and the llm-stats
+        # call it makes asks for the basalt engine.
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"== port {port} | engine Basalt | profile router | "
+                      "model qwen4-35b-a3b + deepseek-v4.1-flash", out.stdout)
+        tokens = out.stdout.split()
+        self.assertIn("--engine", tokens)
+        self.assertEqual(tokens[tokens.index("--engine") + 1], "basalt")
+
+    def test_status_names_a_flowtilla_server_by_its_status_answer(self):
+        # The blocker's shape: a Flowtilla server launched directly on :8000
+        # (`flowtilla --config ... --port 8000`, argv[0] `flowtilla`, not
+        # basalt), no pid file, and its listener is not one of the server
+        # binaries find_servers knows. The probe on the filtered port finds it
+        # through its /v1/status answer, and the engine check behind it names
+        # it Basalt.
+        self.fake_listener(8000, "flowtilla", "--port", "8000")
+        self.stub_flowtilla_curl(8000)
+        self.assert_flowtilla_status(self.run_status("8000"))
+
+    def test_status_with_no_port_finds_the_flowtilla_server_on_8000(self):
+        # Same server, found with no --port at all: the probe walks the known
+        # localhost Basalt ports and :8000 answers as basalt.
+        self.fake_listener(8000, "flowtilla", "--port", "8000")
+        self.stub_flowtilla_curl(8000)
+        self.assert_flowtilla_status(self.run_status_all())
 
     def test_status_lists_every_resident_of_a_cards_router(self):
         # A Basalt router answers /v1/cards: the header's model is every loaded
@@ -3659,14 +3848,15 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertEqual(proc.stderr, "live=0 dead=1\n")
         self.assertTrue(proc.stdout.startswith("bash -c"), proc.stdout[:40])
 
-    def run_stop(self, *args):
+    def run_stop(self, *args, extra_env=None):
         # --stop the way run_ports runs --ports: the same env, so the same stub
         # `ss` (only the pairs stub_ss wrote) first on PATH. A stub `pgrep` that
         # exits 1 makes the global pgrep in --stop find nothing, so it can never
         # signal a real llama-server running on this machine. The timeout is
         # above the 30 s port-release wait llm-serve does after a stop: the
         # stub `ss` still reports the (now dead) listener, so that loop runs
-        # to its end before --stop returns.
+        # to its end before --stop returns. extra_env adds to the env (e.g.
+        # DRY_RUN for the dry --stop path).
         pgrep = self.stub_bin / "pgrep"
         pgrep.write_text("#!/bin/sh\nexit 1\n")
         pgrep.chmod(0o755)
@@ -3675,6 +3865,8 @@ class LlmServeStatsTest(unittest.TestCase):
             "HOME": str(self.tmp / "home"),
             "LOG_DIR": str(self.logs),
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [str(self.bin / "llm-serve"), "--stop", *args],
             capture_output=True,
@@ -3752,6 +3944,135 @@ class LlmServeStatsTest(unittest.TestCase):
         self.assertNotIsInstance(result, BaseException, streams)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Stopped.", result.stdout, result.stdout + result.stderr)
+
+    def test_stop_dry_run_names_a_flowtilla_listener_without_stopping_it(self):
+        # The live check: DRY_RUN=1 --stop 8000 names the target it would stop
+        # and signals nothing - the Flowtilla server on :8000 stays up. The
+        # port answers as basalt, so the listener is ours to stop, even though
+        # its argv names none of our servers.
+        pid = self.fake_listener(8000, "flowtilla", "--port", "8000")
+        self.stub_flowtilla_curl(8000)
+        out = self.run_stop("8000", extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid} on port 8000", out.stdout)
+        self.assertIsNone(self.procs[-1].poll(),
+                          "DRY_RUN --stop killed the flowtilla listener")
+
+    def test_stop_all_dry_run_names_a_flowtilla_listener(self):
+        # Bare DRY_RUN=1 --stop: the sweep claims the Basalt-answering
+        # listener too, and names it without stopping it.
+        pid = self.fake_listener(8020, "flowtilla", "--port", "8020")
+        self.stub_flowtilla_curl(8020)
+        out = self.run_stop(extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid} on port 8020", out.stdout)
+        self.assertIsNone(self.procs[-1].poll(),
+                          "DRY_RUN --stop killed the flowtilla listener")
+
+    def test_stop_dry_run_names_a_pidfile_server_without_stopping_it(self):
+        # The pidfile path too: DRY_RUN names the group it would stop and
+        # signals nothing - the server stays up, the pid file stays.
+        self.fake_server(9340)
+        p = self.procs[-1]
+        out = self.run_stop("9340", extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {p.pid} (pid file {self.logs / 'serve-9340.pid'})",
+                      out.stdout)
+        self.assertIsNone(p.poll(), "DRY_RUN --stop killed the pidfile server")
+        self.assertTrue((self.logs / "serve-9340.pid").exists(),
+                        "DRY_RUN --stop removed the pid file")
+
+    def test_stop_port_refuses_an_ordinary_http_server_that_is_not_basalt(self):
+        # An ordinary HTTP server on the port: its /v1/status answer is an
+        # HTML 404, not a Basalt one, so --stop still refuses it - the
+        # Basalt probe widens what --stop claims, it does not empty it.
+        class PlainHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(404)
+
+            def log_message(self, *args):
+                pass
+
+        port = free_port()
+        server = HTTPServer(("127.0.0.1", port), PlainHandler)
+        threading.Thread(target=server.serve_forever,
+                         kwargs={"poll_interval": 0.01}, daemon=True).start()
+        # server_close runs after shutdown: addCleanup is LIFO, so the last
+        # added (shutdown) is the first run.
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.fake_listener(port, "plain-httpd", "--port", str(port))
+        out = self.run_stop(str(port))
+        self.assertIsNone(self.procs[-1].poll(), "ordinary HTTP server was killed")
+        self.assertIn("not a server we manage", out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_stop_port_refuses_a_listener_whose_port_does_not_answer_basalt(self):
+        # A Flowtilla-named listener on :8000 whose port answers something
+        # that is not a Basalt status (a plain HTTP API here): --stop refuses
+        # it as before, and DRY_RUN changes no refusal.
+        self.fake_listener(8000, "flowtilla", "--port", "8000")
+        curl = self.stub_bin / "curl"
+        curl.write_text('#!/bin/sh\nprintf \'%s\' \'{"object": "list", "data": []}\'\n')
+        curl.chmod(0o755)
+        out = self.run_stop("8000")
+        self.assertIsNone(self.procs[-1].poll(), "non-Basalt listener was killed")
+        self.assertIn("not a server we manage", out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_stop_all_dry_run_names_every_pid_of_a_multi_pid_listener(self):
+        # A forked listener keeps one socket but lists two pids on its ss line:
+        # the bare sweep must parse every pid= and name both known-server pids,
+        # one line each - not just the first pid the line carries.
+        pid1 = self.fake_listener(9401, "llama-server")
+        pid2 = self.fake_listener(9401, "llama-server")
+        self.stub_ss_multi(9401, pid1, pid2)
+        out = self.run_stop(extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid1} on port 9401", out.stdout)
+        self.assertIn(f"Would stop pid {pid2} on port 9401", out.stdout)
+        self.assertEqual(out.stdout.count(f"Would stop pid {pid1} "), 1)
+        self.assertEqual(out.stdout.count(f"Would stop pid {pid2} "), 1)
+
+    def test_stop_port_with_two_pids_refuses_the_unknown_pid(self):
+        # Two pids share the port and the port would answer Basalt, but the
+        # answer must not vouch for the pid whose argv is not a known server:
+        # the known one is named, the unknown one is refused and left running.
+        pid_known = self.fake_listener(9402, "llama-server")
+        pid_unknown = self.fake_listener(9402, "flowtilla")
+        self.stub_ss_multi(9402, pid_known, pid_unknown)
+        self.stub_flowtilla_curl(9402)   # the port answers Basalt
+        out = self.run_stop("9402", extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid_known} on port 9402", out.stdout)
+        self.assertNotIn(f"Would stop pid {pid_unknown}", out.stdout)
+        self.assertIn("not a server we manage", out.stdout)
+        self.assertIsNone(self.procs[-1].poll(), "unknown pid was killed")
+
+    def test_stop_all_with_two_pids_leaves_the_unknown_pid_alone(self):
+        # The bare sweep's Basalt answer vouches only for a single-listener
+        # port: with two pids on the port, the known-server one is named and
+        # the unknown one is left running, not swept in by the port's answer.
+        pid_known = self.fake_listener(9403, "llama-server")
+        pid_unknown = self.fake_listener(9403, "flowtilla")
+        self.stub_ss_multi(9403, pid_known, pid_unknown)
+        self.stub_flowtilla_curl(9403)
+        out = self.run_stop(extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid_known} on port 9403", out.stdout)
+        self.assertNotIn(f"Would stop pid {pid_unknown}", out.stdout)
+        self.assertIsNone(self.procs[-1].poll(), "unknown pid was killed")
+
+    def test_stop_all_dry_run_names_a_pid_on_two_ports_once(self):
+        # A pid that listens on two ports is processed once per port but named
+        # at most once: the bare DRY_RUN sweep must not print the same pid on
+        # two "Would stop" lines.
+        pid = self.fake_listener(9404, "llama-server")
+        self.stub_ss((9404, pid), (9405, pid))
+        out = self.run_stop(extra_env={"DRY_RUN": "1"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn(f"Would stop pid {pid}", out.stdout)
+        self.assertEqual(out.stdout.count(f"Would stop pid {pid} "), 1)
 
 
 class LlmServeOpencodeSyncTest(unittest.TestCase):

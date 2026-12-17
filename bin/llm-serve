@@ -340,7 +340,9 @@ Environment overrides:
                      engine), seconds; 0 turns it off (default: 0)
   DRY_RUN=1          Print the full launch command (plus the generated config for
                      qwen / deepseek / deepseek-maya / router) and exit (no server, no opencode sync, nothing
-                     written to LOG_DIR)
+                     written to LOG_DIR). With --stop it names the targets it would stop
+                     (pid and port) and signals nothing - the way to check a live
+                     server without stopping it
   GPU_WAIT_S=N       Seconds to wait for another of our servers to release GPU
                      memory before refusing to start (default: 60). Counts any
                      process with those executable names, whichever user runs
@@ -376,16 +378,21 @@ EOF
       # group still belongs to one of our servers: recorded start time still
       # matches /proc/<pgid>/stat (when recorded) AND the cmdline is ours.
       # A failed check means the pid was recycled: drop the file, signal nothing.
+      # DRY_RUN names the target instead: no signal, no file removal.
       local f="$1" pgid="" starttime=""
       { read -r pgid starttime; } < "$f" || true
       if [[ "$pgid" =~ ^[0-9]+$ ]] && is_our_cmd "$pgid" &&
          { [[ -z "$starttime" ]] || [[ "$(starttime_of "$pgid" || true)" == "$starttime" ]]; }; then
+        if [[ "${DRY_RUN:-0}" == 1 ]]; then
+          echo "Would stop pid $pgid (pid file $f)"
+          return 0
+        fi
         if stop_session "$pgid"; then   # setsid at launch: pgid == sid
           rm -f "$f"
           return 0
         fi
       fi
-      rm -f "$f"
+      [[ "${DRY_RUN:-0}" == 1 ]] || rm -f "$f"
       return 1
     }
     stop_listener() {
@@ -404,16 +411,37 @@ EOF
         kill -KILL "$pid" 2>/dev/null || true
       fi
     }
+    stop_listener_or_name() {  # $1 pid $2 port: stop it, or under DRY_RUN name it
+      # DRY_RUN exists so a live server can be checked without being stopped:
+      # the line names the target (pid and port) and no signal goes out, so
+      # there is nothing to wait for afterwards either.
+      if [[ "${DRY_RUN:-0}" == 1 ]]; then
+        echo "Would stop pid $1 on port $2 ($(proc_cmdline "$1" || echo 'unknown process'))"
+        return 0
+      fi
+      stop_listener "$1"
+    }
 
-    local stopped=0 refused=0 f pids pid
+    local stopped=0 refused=0 f pids pid port
     if [[ -n "$target_port" ]]; then
       if [[ -f "$LOG_DIR/serve-$target_port.pid" ]]; then
         stop_pidfile "$LOG_DIR/serve-$target_port.pid" && stopped=1
       else
         pids="$(ss -ltnpH "sport = :$target_port" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+        # The port's Basalt answer vouches for its listener only when that
+        # listener is the port's only one: a port shared by several pids must
+        # not have an unknown one swept in on the strength of the port. So
+        # basalt_ok stays 0 unless exactly one pid listens there, and each pid
+        # is stopped only when its own argv names a server we manage - or that
+        # single-listener Basalt proof holds.
+        local n_pids=0 basalt_ok=0
+        for pid in $pids; do n_pids=$((n_pids + 1)); done
+        if (( n_pids == 1 )) && basalt_answers "$target_port"; then
+          basalt_ok=1
+        fi
         for pid in $pids; do
-          if is_server_listener "$pid"; then
-            stop_listener "$pid" && stopped=1
+          if is_server_listener "$pid" || (( basalt_ok )); then
+            stop_listener_or_name "$pid" "$target_port" && stopped=1
           else
             refused=1
             echo "Port $target_port is held by pid $pid: $(proc_cmdline "$pid" || echo 'unknown process') - not a server we manage, leaving it alone."
@@ -425,26 +453,58 @@ EOF
         [[ -e "$f" ]] || continue
         stop_pidfile "$f" && stopped=1
       done
-      # Basalt/Maya servers without a pid file (e.g. started in the foreground).
-      local -a pids2=()
-      mapfile -t pids2 < <(ss -ltnpH 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un || true)
-      for pid in "${pids2[@]}"; do
+      # Basalt/Maya servers without a pid file (e.g. started in the foreground),
+      # and any listener whose port answers as Basalt (the Flowtilla server
+      # runs under its own name). A forked listener can list several pids on one
+      # ss line, so parse every pid= and keep each (port, pid) once: a pid that
+      # also listens on another port is processed once per port, never dropped.
+      # The Basalt answer vouches for a port's listener only when that port has
+      # a single unique listener pid, and a pid is named at most once.
+      local -a sweep=()
+      local entry
+      while read -r port pid; do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        is_server_listener "$pid" || continue
-        stop_listener "$pid" && stopped=1
+        sweep+=("$port $pid")
+      done < <(ss -ltnpH 2>/dev/null | awk '$1 == "LISTEN" {
+                  port = $4; sub(/.*:/, "", port); port += 0
+                  rest = $0
+                  while (match(rest, /pid=[0-9]+/)) {
+                    p = substr(rest, RSTART + 4, RLENGTH - 4)
+                    key = port "," p
+                    if (!(key in seen)) { seen[key] = 1; print port, p }
+                    rest = substr(rest, RSTART + RLENGTH)
+                  }
+                }' | sort -k1,1n -k2,2n || true)
+      local -A port_pids=() named=()
+      for entry in "${sweep[@]}"; do
+        port="${entry%% *}"
+        port_pids["$port"]=$(( ${port_pids["$port"]:-0} + 1 ))
+      done
+      for entry in "${sweep[@]}"; do
+        port="${entry%% *}"; pid="${entry##* }"
+        [[ -n "${named[$pid]:-}" ]] && continue   # one line per pid
+        if is_server_listener "$pid" ||
+           { [[ ${port_pids["$port"]} == 1 ]] && basalt_answers "$port"; }; then
+          stop_listener_or_name "$pid" "$port" && stopped=1
+          named["$pid"]=1
+        fi
       done
     fi
 
     pids="$(find_pids || true)"
     if [[ -n "$pids" ]]; then
       stopped=1
-      kill $pids 2>/dev/null || true
-      for _ in {1..20}; do
-        [[ -z "$(find_pids || true)" ]] && break
-        sleep 0.5
-      done
-      pids="$(find_pids || true)"
-      [[ -n "$pids" ]] && { echo "Still running; forcing."; kill -9 $pids 2>/dev/null || true; }
+      if [[ "${DRY_RUN:-0}" == 1 ]]; then
+        echo "Would stop llama-server pids: $(printf '%s' "$pids" | tr '\n' ' ')"
+      else
+        kill $pids 2>/dev/null || true
+        for _ in {1..20}; do
+          [[ -z "$(find_pids || true)" ]] && break
+          sleep 0.5
+        done
+        pids="$(find_pids || true)"
+        [[ -n "$pids" ]] && { echo "Still running; forcing."; kill -9 $pids 2>/dev/null || true; }
+      fi
     fi
 
     if [[ -n "$target_port" ]]; then
@@ -452,14 +512,22 @@ EOF
         echo "Port $target_port still in use (not one of our servers)." >&2
         return 1
       fi
-      for _ in {1..60}; do
-        ss -ltnH "sport = :$target_port" 2>/dev/null | grep -q . || break
-        sleep 0.5
-      done
-      if ss -ltnH "sport = :$target_port" 2>/dev/null | grep -q .; then
-        echo "Port $target_port still in use." >&2
-        return 1
+      # DRY_RUN named the targets instead of stopping them: no signal went
+      # out, so there is no port release to wait for.
+      if [[ "${DRY_RUN:-0}" != 1 ]]; then
+        for _ in {1..60}; do
+          ss -ltnH "sport = :$target_port" 2>/dev/null | grep -q . || break
+          sleep 0.5
+        done
+        if ss -ltnH "sport = :$target_port" 2>/dev/null | grep -q .; then
+          echo "Port $target_port still in use." >&2
+          return 1
+        fi
       fi
+    fi
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then
+      (( stopped )) || echo "No server running."
+      return 0
     fi
     if (( stopped )); then
       echo "Stopped."
@@ -525,6 +593,62 @@ EOF
               }' | sort -n || true)
   }
 
+  # Does the port answer GET /v1/status as Basalt? The one question the probe,
+  # --status and --stop all ask of a listener their command line does not name:
+  # a Basalt server launched directly (the Flowtilla canary is one) answers as
+  # basalt, an ordinary HTTP server does not.
+  basalt_answers() {  # $1 port -> 0 when 127.0.0.1:$1 answers /v1/status as basalt
+    local body
+    command -v curl >/dev/null 2>&1 || return 1
+    body="$(curl -s -m 0.5 "http://127.0.0.1:$1/v1/status" 2>/dev/null || true)"
+    case "$body" in
+      *'"service": "basalt"'*|*'"service":"basalt"'*) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
+  # Basalt servers launched outside llm-serve have no pid file, and their
+  # listener need not be one of the server binaries is_server_listener knows -
+  # the Flowtilla canary runs under systemd, named `flowtilla`, on :8020 - so
+  # find_servers does not see them. Probe the known localhost Basalt ports,
+  # ascending, and append the ones that answer GET /v1/status as basalt and are
+  # not already listed, with their listener's pid (0 when no pid can be read but
+  # the port answers). A port nothing listens on, or that does not answer as
+  # basalt, adds nothing and says nothing. Appends to the caller-declared
+  # TARGETS, PORTS and CMDS arrays, like find_servers.
+  # Optional $1: a port to probe alone (--status --port); without it, the known
+  # localhost Basalt ports 8000 and 8020.
+  probe_basalt_ports() {
+    local port_filter="${1:-}"
+    local -a ports=(8000 8020)
+    if [[ -n "$port_filter" ]]; then ports=("$port_filter"); fi
+    local port listeners pid
+    command -v curl >/dev/null 2>&1 || return 0
+    for port in "${ports[@]}"; do
+      [[ " ${PORTS[*]-} " == *" $port "* ]] && continue   # find_servers already lists it
+      # One ss per port, filter as elsewhere in this script; the awk keeps the
+      # lines whose local-address column is this port, the way find_servers
+      # reads it, so an ss that ignores the filter cannot hand the probe
+      # another port's listener. -p names the listener's pid when ss can read
+      # it (not for another user's process). No line: nothing listens there, or
+      # ss cannot see it - the probe adds nothing either way.
+      listeners="$(ss -ltnpH "sport = :$port" 2>/dev/null |
+                     awk -v p="$port" '$1 == "LISTEN" { q = $4; sub(/.*:/, "", q); if (q == p) print }' || true)"
+      [[ -n "$listeners" ]] || continue
+      basalt_answers "$port" || continue
+      # the pid of the first listener line that names one; none readable -> 0
+      pid="$(printf '%s\n' "$listeners" |
+               awk 'match($0, /pid=[0-9]+/) { print substr($0, RSTART + 4, RLENGTH - 4); exit }' || true)"
+      [[ "$pid" =~ ^[0-9]+$ ]] || pid=0
+      TARGETS+=("$pid"); PORTS+=("$port")
+      if (( pid > 0 )); then
+        CMDS+=("$(ps -o cmd= -p "$pid" 2>/dev/null | tr '\n' ' ' || true)")
+      else
+        CMDS+=("")   # no pid to read a command from; the empty entry keeps the arrays aligned
+      fi
+    done
+  }
+
   do_status() {
     # --port N filters the servers to show; everything else goes to llm-stats.
     local port_filter=""
@@ -543,9 +667,13 @@ EOF
     # Server discovery lives in find_servers: pid files first (process groups),
     # then any server found by its listening socket (no pid file, e.g. started
     # in the foreground) that is not already covered by one of those groups.
+    # Basalt servers launched outside llm-serve (the Flowtilla canary is one)
+    # join through the probe: no filter, the known localhost ports; with
+    # --port N, just that port.
     local -a TARGETS=() PORTS=() CMDS=()
     local cmd
     find_servers "$port_filter"
+    probe_basalt_ports "$port_filter"
 
     if [[ ${#TARGETS[@]} -eq 0 ]]; then
       echo "No server running."
@@ -605,6 +733,12 @@ EOF
           esac
           ;;
       esac
+      # The command line named no engine of ours (a listener the probe added,
+      # like the Flowtilla server launched directly, is one): the port itself
+      # decides - it is a Basalt server when it answers /v1/status as basalt.
+      if [[ "$engine" == auto ]] && basalt_answers "${PORTS[$i]}"; then
+        engine="basalt"; elabel="Basalt"
+      fi
       model=""
       if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
         models_json="$(curl -s -m 2 "http://127.0.0.1:${PORTS[$i]}/v1/models" || true)"
@@ -783,11 +917,13 @@ EOF
       return 0
       ;;
     # internal, used by llm-stats --rediscover: one "<port> <pid>" line per running
-    # server, in find_servers order; nothing when no server runs. Not in the help text.
+    # server, in find_servers order, then the probed Basalt ports; nothing when no
+    # server runs. Not in the help text.
     --ports)
       local -a TARGETS=() PORTS=() CMDS=()
       local i
       find_servers
+      probe_basalt_ports   # basalt servers launched outside llm-serve, e.g. the canary
       for i in "${!TARGETS[@]}"; do echo "${PORTS[$i]} ${TARGETS[$i]}"; done
       return 0
       ;;
@@ -829,6 +965,7 @@ EOF
       local -a TARGETS=() PORTS=() CMDS=() REDISCOVER_ARGS=()
       if (( ${#PORT_ARGS[@]} == 0 )) && [[ -z "$PORT_SET" ]] && (( ! REMOTE_HOST )); then
         find_servers
+        probe_basalt_ports   # basalt servers launched outside llm-serve, e.g. the canary
         for p in "${PORTS[@]}"; do PORT_ARGS+=(--port "$p"); done
         # the live view asks this script again every 5 s, so a server that stopped and
         # another one started in its place show up without restarting the dashboard
