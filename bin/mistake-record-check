@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""mistake-record-check - validate and append mistake training records.
+
+A dataset folder holds records.jsonl (one JSON object per line), patterns.json
+({"patterns": [{"id": "P01", "name": "..."}, ...]}) and artifacts/<id>/ folders.
+Point at it with --dataset DIR or $MISTAKE_DATASET; there is no default path.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ID_RE = re.compile(r"\d{8}-\d{4}-[a-z0-9][a-z0-9-]*")
+REQUIRED_KEYS = (
+    "schema_version", "id", "when", "project", "repo", "base_commit", "model",
+    "session", "prompt", "pattern_id", "pattern", "cause", "guard_in_brief",
+    "turn", "wrong_action", "counterfactual", "check_cmd", "severity",
+    "signal", "rejected", "chosen", "feedback", "critique",
+)
+ALLOWED_KEYS = frozenset(REQUIRED_KEYS) | {"context", "note"}
+CAUSES = ("instruction", "skill", "harness", "brief")
+SEVERITIES = ("high", "medium", "low")
+
+
+def die(message, code=2):
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def is_str(value):
+    return isinstance(value, str)
+
+
+def is_obj(value):
+    return isinstance(value, dict)
+
+
+def is_pos_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def collapse_ws(text):
+    return " ".join(text.split())
+
+
+def record_id_label(rec):
+    rec_id = rec.get("id")
+    return rec_id if is_str(rec_id) else "?"
+
+
+class Dataset:
+    def __init__(self, dataset):
+        self.root = Path(dataset)
+        self.records_path = self.root / "records.jsonl"
+        self.patterns_path = self.root / "patterns.json"
+        if not self.records_path.is_file():
+            die(f"records.jsonl not found in {self.root}")
+        if not self.patterns_path.is_file():
+            die(f"patterns.json not found in {self.root}")
+        try:
+            patterns = json.loads(self.patterns_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            die(f"cannot read patterns.json: {exc}")
+        if not is_obj(patterns) or not isinstance(patterns.get("patterns"), list):
+            die('patterns.json is malformed: expected {"patterns": [...]}')
+        self.pattern_ids = {entry["id"] for entry in patterns["patterns"]
+                            if is_obj(entry) and is_str(entry.get("id"))}
+
+    def resolve_path(self, raw):
+        if not is_str(raw) or raw == "":
+            return None, "must be a non-empty string"
+        if "\x00" in raw:
+            return None, "must not contain a NUL byte"
+        if raw.startswith("/"):
+            return None, "must not be an absolute path"
+        if raw.startswith("~"):
+            return None, "must not start with ~"
+        root = self.root.resolve()
+        candidate = (self.root / raw).resolve()
+        if not candidate.is_relative_to(root):
+            return None, "path escapes the dataset directory"
+        if not candidate.is_file():
+            return None, "file does not exist"
+        return candidate, None
+
+
+def validate_record(rec, ds, existing_ids):
+    errors = []
+
+    def err(field, message):
+        errors.append((field, message))
+
+    if not is_obj(rec):
+        return [("?", "not a JSON object")]
+
+    if "schema_version" in rec:
+        version = rec["schema_version"]
+        if not (isinstance(version, int) and not isinstance(version, bool) and version == 2):
+            return [("schema_version", "must be 2")]
+
+    for key in REQUIRED_KEYS:
+        if key not in rec:
+            err(key, "missing required key")
+    for key in rec:
+        if key not in ALLOWED_KEYS:
+            err(key, "unknown key")
+
+    if "id" in rec:
+        rec_id = rec["id"]
+        if not is_str(rec_id):
+            err("id", "must be a string")
+        elif not ID_RE.fullmatch(rec_id):
+            err("id", r"must match ^\d{8}-\d{4}-[a-z0-9][a-z0-9-]*$")
+        else:
+            if rec_id in existing_ids:
+                err("id", "duplicate id (already in records.jsonl)")
+            if not (ds.root / "artifacts" / rec_id).is_dir():
+                err("id", f"no artifacts/{rec_id}/ folder")
+
+    if "when" in rec:
+        value = rec["when"]
+        if not is_str(value):
+            err("when", "must be an ISO 8601 string")
+        else:
+            try:
+                stamp = datetime.fromisoformat(value)
+            except ValueError:
+                stamp = None
+                err("when", "is not valid ISO 8601")
+            if stamp is not None and stamp.tzinfo is None:
+                err("when", "must carry a UTC offset")
+
+    for field in ("project", "repo", "base_commit", "pattern", "wrong_action",
+                  "counterfactual", "critique"):
+        if field in rec:
+            value = rec[field]
+            if not is_str(value) or value == "":
+                err(field, "must be a non-empty string")
+
+    if is_str(rec.get("counterfactual")) and rec.get("counterfactual") == rec.get("wrong_action"):
+        err("counterfactual", "must differ from wrong_action")
+
+    if "model" in rec:
+        model = rec["model"]
+        if not is_obj(model):
+            err("model", "must be an object")
+        else:
+            for field in ("alias", "pack", "engine", "effort"):
+                if field not in model:
+                    err(f"model.{field}", "missing")
+                elif not is_str(model[field]) or model[field] == "":
+                    err(f"model.{field}", "must be a non-empty string")
+            if "sampling" not in model:
+                err("model.sampling", "missing")
+            elif not is_obj(model["sampling"]):
+                err("model.sampling", "must be an object")
+            for field in ("context", "output_cap"):
+                if field not in model:
+                    err(f"model.{field}", "missing")
+                elif not is_pos_int(model[field]):
+                    err(f"model.{field}", "must be a positive integer")
+
+    brief_path = None
+    export_path = None
+    if "session" in rec:
+        session = rec["session"]
+        if not is_obj(session):
+            err("session", "must be an object")
+        else:
+            if "id" not in session:
+                err("session.id", "missing")
+            elif not is_str(session["id"]) or not session["id"].startswith("ses_"):
+                err("session.id", "must start with ses_")
+            if "export" not in session:
+                err("session.export", "missing")
+            else:
+                path, problem = ds.resolve_path(session["export"])
+                if problem:
+                    err("session.export", problem)
+                else:
+                    export_path = path
+    if "prompt" in rec:
+        prompt = rec["prompt"]
+        if not is_obj(prompt):
+            err("prompt", "must be an object")
+        else:
+            if "brief" not in prompt:
+                err("prompt.brief", "missing")
+            else:
+                path, problem = ds.resolve_path(prompt["brief"])
+                if problem:
+                    err("prompt.brief", problem)
+                else:
+                    brief_path = path
+
+    if "pattern_id" in rec:
+        value = rec["pattern_id"]
+        if value != "new" and (not is_str(value) or value not in ds.pattern_ids):
+            err("pattern_id", 'must be "new" or a pattern id from patterns.json')
+
+    if "cause" in rec and rec["cause"] not in CAUSES:
+        err("cause", "must be one of " + ", ".join(CAUSES))
+    if "severity" in rec and rec["severity"] not in SEVERITIES:
+        err("severity", "must be one of " + ", ".join(SEVERITIES))
+
+    if "guard_in_brief" in rec:
+        guard = rec["guard_in_brief"]
+        if not is_obj(guard):
+            err("guard_in_brief", "must be an object")
+        else:
+            present = guard.get("present")
+            quote = guard.get("quote")
+            has_present = "present" in guard
+            has_quote = "quote" in guard
+            if not has_present:
+                err("guard_in_brief.present", "missing")
+            elif not isinstance(present, bool):
+                err("guard_in_brief.present", "must be a boolean")
+            if not has_quote:
+                err("guard_in_brief.quote", "missing")
+            elif not is_str(quote):
+                err("guard_in_brief.quote", "must be a string")
+            if present is True and has_quote and is_str(quote):
+                collapsed = collapse_ws(quote)
+                if collapsed == "":
+                    err("guard_in_brief.quote", "must be non-empty when present is true")
+                elif brief_path is not None:
+                    try:
+                        brief_text = collapse_ws(brief_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError):
+                        brief_text = None
+                        err("prompt.brief", "cannot read the brief file")
+                    if brief_text is not None and collapsed not in brief_text:
+                        err("guard_in_brief.quote", "does not occur in the brief")
+            elif present is False and has_quote and is_str(quote):
+                if quote != "":
+                    err("guard_in_brief.quote", 'must be "" when present is false')
+
+    if "turn" in rec:
+        turn = rec["turn"]
+        if not is_obj(turn):
+            err("turn", "must be an object")
+        else:
+            message_id = turn.get("message_id")
+            part_id = turn.get("part_id")
+            summary = turn.get("summary")
+            if "message_id" not in turn:
+                err("turn.message_id", "missing")
+            elif not is_str(message_id) or not message_id.startswith("msg_"):
+                err("turn.message_id", "must start with msg_")
+            if "part_id" not in turn:
+                err("turn.part_id", "missing")
+            elif not is_str(part_id) or not part_id.startswith("prt_"):
+                err("turn.part_id", "must start with prt_")
+            if "summary" not in turn:
+                err("turn.summary", "missing")
+            elif not is_str(summary) or summary == "":
+                err("turn.summary", "must be a non-empty string")
+            if export_path is not None and is_str(message_id) and is_str(part_id):
+                try:
+                    export = json.loads(export_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    export = None
+                    err("session.export", "cannot read the session export")
+                if export is not None:
+                    messages = export.get("messages") if is_obj(export) else None
+                    if not isinstance(messages, list):
+                        messages = []
+                    message = None
+                    for candidate in messages:
+                        if (is_obj(candidate) and is_obj(candidate.get("info"))
+                                and candidate["info"].get("id") == message_id):
+                            message = candidate
+                            break
+                    if message is None:
+                        err("turn.message_id", "message not in export")
+                    else:
+                        parts = message.get("parts")
+                        if not isinstance(parts, list):
+                            parts = []
+                        part_found = any(is_obj(part) and part.get("id") == part_id for part in parts)
+                        if not part_found:
+                            err("turn.part_id", "part not in that message")
+
+    if "check_cmd" in rec:
+        value = rec["check_cmd"]
+        if value is not None and (not is_str(value) or value == ""):
+            err("check_cmd", "must be a non-empty string or null")
+
+    for field in ("signal", "rejected", "chosen", "feedback"):
+        if field in rec:
+            value = rec[field]
+            if value is None:
+                err(field, "must not be null")
+            elif not is_str(value) and not is_obj(value):
+                err(field, "must be a string or an object")
+
+    return errors
+
+
+def cmd_check(ds):
+    total = ok = bad = legacy = 0
+    seen = set()
+    try:
+        fh = ds.records_path.open("rb")
+    except OSError as exc:
+        die(f"cannot read records.jsonl: {exc}")
+    with fh:
+        for number, raw_line in enumerate(fh, start=1):
+            if not raw_line.strip():
+                continue
+            total += 1
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                bad += 1
+                print(f"line {number} ?: json: not valid UTF-8")
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                bad += 1
+                print(f"line {number} ?: json: not valid JSON")
+                continue
+            if not is_obj(rec):
+                bad += 1
+                print(f"line {number} ?: json: not a JSON object")
+                continue
+            label = record_id_label(rec)
+            if "schema_version" in rec:
+                errors = validate_record(rec, ds, seen)
+                rec_id = rec.get("id")
+                if is_str(rec_id):
+                    seen.add(rec_id)
+                if errors:
+                    bad += 1
+                    for field, message in errors:
+                        print(f"line {number} {label}: {field}: {message}")
+                else:
+                    ok += 1
+            else:
+                legacy += 1
+                old_id = rec.get("id")
+                if is_str(old_id):
+                    seen.add(old_id)
+    print(f"{total} records: {ok} v2 ok, {bad} with errors, {legacy} legacy (not validated)")
+    return 1 if bad else 0
+
+
+def cmd_append(ds, file_str):
+    src = Path(file_str)
+    if not src.is_file():
+        die(f"record file not found: {src}")
+    try:
+        text = src.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read {src}: {exc}")
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        print("?: json: not valid JSON")
+        return 1
+    if not is_obj(rec):
+        print("?: json: not a JSON object")
+        return 1
+    label = record_id_label(rec)
+    try:
+        fh = ds.records_path.open("r+b")
+    except OSError as exc:
+        die(f"cannot open records.jsonl: {exc}")
+    with fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        raw = fh.read()
+        existing = set()
+        for number, raw_line in enumerate(raw.split(b"\n"), start=1):
+            if not raw_line.strip():
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                print(f"line {number} ?: json: not valid UTF-8")
+                return 1
+            try:
+                old = json.loads(line)
+            except ValueError:
+                continue
+            old_id = old.get("id") if is_obj(old) else None
+            if is_str(old_id):
+                existing.add(old_id)
+        errors = validate_record(rec, ds, existing)
+        if errors:
+            for field, message in errors:
+                print(f"{label}: {field}: {message}")
+            return 1
+        fh.seek(0, os.SEEK_END)
+        if raw and not raw.endswith(b"\n"):
+            fh.write(b"\n")
+        fh.write(json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n")
+        fh.flush()
+    print(f"appended {rec['id']}")
+    return 0
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dataset", metavar="DIR",
+                        help="dataset folder holding records.jsonl, patterns.json and artifacts/ "
+                             "(default: $MISTAKE_DATASET)")
+    parser = argparse.ArgumentParser(prog="mistake-record-check",
+                                     description="Validate and append mistake training records.")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    sub.add_parser("check", parents=[common], help="validate every line of records.jsonl")
+    ap = sub.add_parser("append", parents=[common], help="append one record held by FILE")
+    ap.add_argument("file", metavar="FILE", help="file holding one record as a JSON object")
+    args = parser.parse_args(argv)
+
+    dataset = args.dataset or os.environ.get("MISTAKE_DATASET")
+    if not dataset:
+        print("no dataset: pass --dataset DIR or set MISTAKE_DATASET", file=sys.stderr)
+        return 2
+    ds = Dataset(dataset)
+    if args.command == "check":
+        return cmd_check(ds)
+    return cmd_append(ds, args.file)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
