@@ -29,7 +29,29 @@ is_server_listener() {  # $1 pid -> 0 if its argv is one of our server processes
     prev="$arg"
     first=0
   done 2>/dev/null < "/proc/$1/cmdline" || return 1
-  if [[ "$found" == 1 && "$mock" == 0 ]]; then return 0; else return 1; fi
+  if [[ "$found" == 1 && "$mock" == 0 ]]; then
+    # A cargo test binary can start a child that looks like one of our
+    # servers (a basalt-named process on a random port). Before claiming it,
+    # walk its ancestors - parent pid = field 4 of /proc/<pid>/stat, read as
+    # starttime_of does - and drop the listener once an ancestor's argv[0] is
+    # under */target/*/deps/*. Stop at pid 1, pid 0, an unreadable /proc
+    # entry, or after 64 steps, so a broken chain cannot loop for ever.
+    local pid="$1" stat rest ppid argv0 step=0
+    while [[ "$step" -lt 64 ]]; do
+      step=$((step + 1))
+      stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || break
+      rest="${stat##*) }"   # drop through the comm field; remainder starts at field 3 (state)
+      set -- $rest          # original field N is now positional $((N - 2)), so 4 -> $2
+      ppid="${2:-}"
+      if [[ -z "$ppid" || "$ppid" == 0 || "$ppid" == 1 ]]; then break; fi
+      argv0=""
+      if ! IFS= read -r -d '' argv0 2>/dev/null < "/proc/$ppid/cmdline"; then break; fi
+      if [[ "$argv0" == */target/*/deps/* ]]; then return 1; fi
+      pid="$ppid"
+    done
+    return 0
+  fi
+  return 1
 }
 starttime_of() {  # $1 pid -> start time (field 22 of /proc/<pid>/stat)
   local stat rest

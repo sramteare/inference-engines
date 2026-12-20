@@ -3205,6 +3205,183 @@ class LlmServeStatsTest(unittest.TestCase):
         self.fake_listener(9314, "/x/bin/basalt-helper")
         self.assertEqual(self.run_ports(), [])
 
+    def test_ports_ignores_a_server_started_by_a_cargo_test_binary(self):
+        # A cargo test binary (argv[0] under target/<profile>/deps/) started
+        # the basalt child: the server is a test's child, not one of ours, so
+        # --ports must not list it.
+        code = (
+            "import subprocess, sys, time\n"
+            "py = sys.argv[1]\n"
+            "kid = subprocess.Popen(['bash', '-c', 'exec -a \"$0\" \"$@\"',\n"
+            "                        'basalt', py, '-c',\n"
+            "                        'import time; time.sleep(600)',\n"
+            "                        '--config', 'c.json', '--port', '9316'])\n"
+            "print(kid.pid, flush=True)\n"
+            "time.sleep(600)\n"
+        )
+        # Inside a process renamed by exec -a, sys.executable is the fake
+        # argv[0] (what a cargo test binary looks like from inside), so the
+        # real interpreter rides along as an extra argv.
+        parent = subprocess.Popen(
+            ["bash", "-c", 'exec -a "$0" "$@"',
+             "/x/flowtilla/target/debug/deps/tg1d_identity-0123456789abcdef",
+             sys.executable, "-c", code, sys.executable],
+            stdout=subprocess.PIPE, text=True)
+        self.procs.append(parent)
+        pipe = parent.stdout
+        if pipe is None:
+            self.fail("stdout pipe missing")
+        line = pipe.readline().strip()
+        self.assertNotEqual(line, "", "the fake cargo test binary never named its child")
+        kid_pid = int(line)
+        pipe.close()
+
+        def kill_kid():
+            try:
+                os.kill(kid_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(kill_kid)
+        self.stub_ss((9316, kid_pid))
+        cmdline = Path(f"/proc/{kid_pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                argv = []
+            if argv and argv[0] == b"basalt":
+                break  # the child renamed itself: its argv is final
+            if time.monotonic() > deadline:
+                self.fail("the child of the fake cargo test binary never renamed itself")
+            time.sleep(0.05)
+        self.assertEqual(self.run_ports(), [])
+
+    def test_ports_ignores_a_server_two_levels_below_a_cargo_test_binary(self):
+        # Same shape as the test above, but a plain bash process sits between
+        # the test binary and the basalt child: the ancestor walk must not
+        # stop at the first step.
+        middle = self.tmp / "middle.sh"
+        middle.write_text(
+            "#!/bin/bash\n"
+            "pidfile=$1\n"
+            "py=$2\n"
+            "bash -c 'exec -a \"$0\" \"$@\"' basalt \"$py\" -c "
+            "'import time; time.sleep(600)' --config c.json --port 9316 &\n"
+            "kid=$!\n"
+            "printf '%s\\n' \"$kid\" > \"$pidfile\"\n"
+            "wait\n"
+        )
+        middle.chmod(0o755)
+        code = (
+            "import subprocess, sys, time\n"
+            "py, pidfile, middle = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "mid = subprocess.Popen(['bash', middle, pidfile, py])\n"
+            "deadline = time.monotonic() + 10\n"
+            "while True:\n"
+            "    try:\n"
+            "        kid = int(open(pidfile).read().split()[0])\n"
+            "        break\n"
+            "    except (FileNotFoundError, ValueError, IndexError):\n"
+            "        pass\n"
+            "    if time.monotonic() > deadline:\n"
+            "        sys.exit('the middle bash never named its child')\n"
+            "    time.sleep(0.05)\n"
+            "print(kid, mid.pid, flush=True)\n"
+            "mid.wait()\n"
+        )
+        # Same as the test above: the renamed parent's sys.executable is the
+        # fake argv[0], so the real interpreter rides along as an extra argv.
+        parent = subprocess.Popen(
+            ["bash", "-c", 'exec -a "$0" "$@"',
+             "/x/flowtilla/target/debug/deps/tg1d_identity-0123456789abcdef",
+             sys.executable, "-c", code, sys.executable,
+             str(self.tmp / "kid-pid"), str(middle)],
+            stdout=subprocess.PIPE, text=True)
+        self.procs.append(parent)
+        pipe = parent.stdout
+        if pipe is None:
+            self.fail("stdout pipe missing")
+        line = pipe.readline().strip()
+        self.assertNotEqual(line, "", "the fake cargo test binary never named its child")
+        kid_pid, mid_pid = (int(part) for part in line.split())
+        pipe.close()
+
+        def kill_chain():
+            for pid in (kid_pid, mid_pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(kill_chain)
+        self.stub_ss((9316, kid_pid))
+        cmdline = Path(f"/proc/{kid_pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                argv = []
+            if argv and argv[0] == b"basalt":
+                break  # the child renamed itself: its argv is final
+            if time.monotonic() > deadline:
+                self.fail("the child two levels below the fake test binary never renamed itself")
+            time.sleep(0.05)
+        self.assertEqual(self.run_ports(), [])
+
+    def test_ports_keeps_a_server_whose_parent_is_not_a_test_binary(self):
+        # The parent is a normal built binary, not one under target/*/deps/:
+        # the basalt child it started is a real server and stays listed.
+        code = (
+            "import subprocess, sys, time\n"
+            "py = sys.argv[1]\n"
+            "kid = subprocess.Popen(['bash', '-c', 'exec -a \"$0\" \"$@\"',\n"
+            "                        'basalt', py, '-c',\n"
+            "                        'import time; time.sleep(600)',\n"
+            "                        '--config', 'c.json', '--port', '9317'])\n"
+            "print(kid.pid, flush=True)\n"
+            "time.sleep(600)\n"
+        )
+        # Same as the cargo-test tests: the renamed parent's sys.executable is
+        # the fake argv[0], so the real interpreter rides along as an argv.
+        parent = subprocess.Popen(
+            ["bash", "-c", 'exec -a "$0" "$@"',
+             "/x/flowtilla/target/debug/flowtilla",
+             sys.executable, "-c", code, sys.executable],
+            stdout=subprocess.PIPE, text=True)
+        self.procs.append(parent)
+        pipe = parent.stdout
+        if pipe is None:
+            self.fail("stdout pipe missing")
+        line = pipe.readline().strip()
+        self.assertNotEqual(line, "", "the fake flowtilla binary never named its child")
+        kid_pid = int(line)
+        pipe.close()
+
+        def kill_kid():
+            try:
+                os.kill(kid_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(kill_kid)
+        self.stub_ss((9317, kid_pid))
+        cmdline = Path(f"/proc/{kid_pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                argv = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                argv = []
+            if argv and argv[0] == b"basalt":
+                break  # the child renamed itself: its argv is final
+            if time.monotonic() > deadline:
+                self.fail("the child of the fake flowtilla binary never renamed itself")
+            time.sleep(0.05)
+        self.assertEqual(self.run_ports(), [f"9317 {kid_pid}"])
+
     def test_ports_adds_a_basalt_server_outside_llm_serve(self):
         # The Flowtilla canary: basalt under systemd on :8020, so no pid file,
         # and its listener is named `flowtilla`, not one of the server binaries
