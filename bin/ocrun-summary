@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""ocrun-summary: one JSON summary line per opencode run in a runs file.
+
+`record` appends a run line: run metadata, a sha256 of the prompt (never the prompt text),
+guards, and metrics computed from an opencode export JSON - either run now via
+`opencode export SID` (stdout written straight into a file: the snap build cuts piped
+stdout at 131072 bytes) or read from a file that already exists. With neither option,
+or an empty `--session-id` (the hook's "no session found" call), the line is still
+written with `export_error: "no session id"` and null metrics; a stray `--export-out`
+is ignored. `--session-id` without `--export-out` writes the line too, with
+`export_error: "no --export-out for the export"`. `outcome` appends the pass/fail
+outcome of an already recorded session.
+
+Both append ONE line under an exclusive fcntl.flock on the runs file, creating parent
+folders as needed. The runs file is --runs-file, else $OCRUN_RUNS_FILE, else
+${XDG_DATA_HOME:-$HOME/.local/share}/opencode-runs/runs.jsonl.
+
+record never fails the caller: unexpected errors print `ocrun-summary: <error>` to
+stderr and exit 0. Only bad command-line usage exits 2. outcome exits 1 (nothing
+written) when no run line exists for the session.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROG = "ocrun-summary"
+GUARD_RE = re.compile(r"^P\d{2}$")
+EDIT_TOOLS = {"edit", "write", "multiedit", "patch"}
+VALUE_OPTS = {
+    "-m": "model",
+    "--model": "model",
+    "--variant": "variant",
+    "--title": "title",
+    "-s": "resumed_from",
+    "--session": "resumed_from",
+    "--dir": "dir",
+}
+# Options of `opencode run` that take a value but are not stored and must not
+# be mistaken for the prompt.
+SKIP_VALUE_OPTS = {
+    "--format",
+    "--agent",
+    "--file",
+    "-f",
+    "--port",
+    "--attach",
+    "--log-level",
+}
+METRIC_KEYS = (
+    "session_id",
+    "model_id",
+    "steps",
+    "finish",
+    "tokens_in",
+    "tokens_out",
+    "max_step_input",
+    "tool_calls",
+    "tools_before_first_edit",
+    "first_edit_step",
+    "length_stops",
+    "outside_path_cmds",
+    "files_edited_n",
+    "wall_s",
+)
+
+
+def usage_error(msg):
+    print(f"{PROG}: {msg}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def runs_file_path(cli_value):
+    if cli_value:
+        return Path(cli_value).expanduser()
+    env = os.environ.get("OCRUN_RUNS_FILE")
+    if env:
+        return Path(env).expanduser()
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
+    return Path(base) / "opencode-runs" / "runs.jsonl"
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def append_line(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def parse_opencode_args(args):
+    found = {}
+    prompt = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in VALUE_OPTS:
+            if i + 1 < len(args):
+                found[VALUE_OPTS[a]] = args[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if a in SKIP_VALUE_OPTS:
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if a.startswith("--") and "=" in a:
+            key, _, val = a.partition("=")
+            if key in VALUE_OPTS:
+                found[VALUE_OPTS[key]] = val
+                i += 1
+                continue
+            if key in SKIP_VALUE_OPTS:
+                i += 1
+                continue
+        if not a.startswith("-"):
+            prompt = a
+        i += 1
+    return found, prompt
+
+
+def parse_guards(raw):
+    valid, invalid = [], []
+    for item in re.split(r"[,\s]+", raw or ""):
+        if not item:
+            continue
+        (valid if GUARD_RE.match(item) else invalid).append(item)
+    return valid, invalid
+
+
+DEFAULT_EXPORT_TIMEOUT = 120.0
+
+
+def export_timeout():
+    raw = os.environ.get("OCRUN_SUMMARY_EXPORT_TIMEOUT", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_EXPORT_TIMEOUT
+    if value <= 0:
+        return DEFAULT_EXPORT_TIMEOUT
+    return value
+
+
+def run_export(sid, cwd, out_path, timeout):
+    with open(out_path, "wb") as fh:
+        proc = subprocess.run(
+            ["opencode", "export", sid],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdout=fh,
+            timeout=timeout,
+        )
+    return proc.returncode
+
+
+def null_metrics():
+    return {k: None for k in METRIC_KEYS}
+
+
+def export_metrics(data):
+    info = data.get("info") or {}
+    messages = data.get("messages") or []
+    assistants = [
+        m for m in messages if (m.get("info") or {}).get("role") == "assistant"
+    ]
+    finish = Counter()
+    tokens_in = 0
+    tokens_out = 0
+    step_inputs = []
+    tool_calls = Counter()
+    files_edited = set()
+    completed = []
+    tools_before_first_edit = None
+    first_edit_step = None
+    length_stops = 0
+    outside_path_cmds = 0
+    tool_parts_seen = 0
+    for idx, msg in enumerate(assistants):
+        mi = msg.get("info") or {}
+        if mi.get("finish") is not None:
+            finish[mi["finish"]] += 1
+        tok = mi.get("tokens") or {}
+        tokens_in += tok.get("input") or 0
+        tokens_out += tok.get("output") or 0
+        if tok.get("input") is not None:
+            step_inputs.append(tok["input"])
+        time_info = mi.get("time") or {}
+        if time_info.get("completed") is not None:
+            completed.append(time_info["completed"])
+        parts = msg.get("parts") or []
+        if mi.get("finish") == "length" and not {
+            p.get("type") for p in parts
+        } & {"tool", "text"}:
+            length_stops += 1
+        for part in parts:
+            ptype = part.get("type")
+            if ptype == "patch":
+                if first_edit_step is None:
+                    first_edit_step = idx
+                    tools_before_first_edit = tool_parts_seen
+                for f in part.get("files") or []:
+                    files_edited.add(f)
+            elif ptype == "tool":
+                tool_parts_seen += 1
+                tool = part.get("tool")
+                tool_calls[tool] += 1
+                inp = (part.get("state") or {}).get("input") or {}
+                if tool == "bash":
+                    cmd = inp.get("command") or ""
+                    if "/tmp/" in cmd or "/dev/null" in cmd:
+                        outside_path_cmds += 1
+                if tool in EDIT_TOOLS:
+                    if first_edit_step is None:
+                        first_edit_step = idx
+                        tools_before_first_edit = tool_parts_seen - 1
+                    if tool in ("edit", "write"):
+                        file_path = inp.get("filePath")
+                        if file_path:
+                            files_edited.add(file_path)
+    first_created = None
+    if messages:
+        first_created = ((messages[0].get("info") or {}).get("time") or {}).get(
+            "created"
+        )
+    if first_created is not None and completed:
+        wall_s = (max(completed) - first_created) / 1000
+    else:
+        wall_s = None
+    return {
+        "session_id": info.get("id"),
+        "model_id": (info.get("model") or {}).get("id"),
+        "steps": len(assistants),
+        "finish": dict(finish),
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "max_step_input": max(step_inputs) if step_inputs else None,
+        "tool_calls": dict(tool_calls),
+        "tools_before_first_edit": tools_before_first_edit,
+        "first_edit_step": first_edit_step,
+        "length_stops": length_stops,
+        "outside_path_cmds": outside_path_cmds,
+        "files_edited_n": len(files_edited),
+        "wall_s": wall_s,
+    }
+
+
+def cmd_record(args):
+    runs_path = runs_file_path(args.runs_file)
+    found, prompt = parse_opencode_args(args.opencode_args)
+    if prompt is None:
+        prompt = ""
+    run_dir = args.dir or found.get("dir")
+    guards, guards_invalid = parse_guards(args.guards)
+    export_error = None
+    metrics = null_metrics()
+    if args.session_id:
+        if not args.export_out:
+            export_error = "no --export-out for the export"
+        else:
+            timeout = export_timeout()
+            try:
+                rc = run_export(args.session_id, run_dir, args.export_out, timeout)
+                if rc != 0:
+                    export_error = f"opencode export exited {rc}"
+                else:
+                    metrics = export_metrics(
+                        json.loads(Path(args.export_out).read_text(encoding="utf-8"))
+                    )
+            except Exception as exc:
+                export_error = f"export failed: {exc}"
+    elif args.export:
+        try:
+            metrics = export_metrics(
+                json.loads(Path(args.export).read_text(encoding="utf-8"))
+            )
+        except Exception as exc:
+            export_error = f"export file unreadable or invalid: {exc}"
+    else:
+        # No session id and no export file: the hook records a run where ocrun found
+        # no session. Still write a line, with null metrics.
+        export_error = "no session id"
+    line = {
+        "type": "run",
+        "v": 1,
+        "ts": now_iso(),
+        "dir": run_dir,
+        "rc": args.rc,
+        "started": args.started,
+        "ended": args.ended,
+        "try": args.try_n,
+        "resume_n": args.resume_n,
+        "base_commit": args.base_commit,
+        "branch": args.branch,
+        "model": found.get("model"),
+        "variant": found.get("variant"),
+        "title": found.get("title"),
+        "resumed_from": found.get("resumed_from"),
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "prompt_chars": len(prompt),
+        "guards": guards,
+        "guards_invalid": guards_invalid,
+        "export_ok": export_error is None,
+        "export_error": export_error,
+        **metrics,
+    }
+    append_line(runs_path, line)
+
+
+def cmd_outcome(args):
+    runs_path = runs_file_path(args.runs_file)
+    if not args.session.startswith("ses_"):
+        usage_error(f"--session must start with ses_, got {args.session!r}")
+    if args.result == "fail" and not args.record:
+        usage_error("--record is required when --result fail")
+    if not runs_path.exists():
+        print(
+            f"{PROG}: no runs file {runs_path}; no run line for session {args.session}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    with open(runs_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            known = False
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") == "run" and obj.get("session_id") == args.session:
+                    known = True
+                    break
+            if not known:
+                print(
+                    f"{PROG}: no run line for session {args.session} in {runs_path}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            fh.seek(0, os.SEEK_END)
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "outcome",
+                        "v": 1,
+                        "ts": now_iso(),
+                        "session_id": args.session,
+                        "result": args.result,
+                        "record": args.record,
+                        "note": args.note,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--runs-file",
+        default=None,
+        help="runs file (default: $OCRUN_RUNS_FILE, else "
+        "${XDG_DATA_HOME:-$HOME/.local/share}/opencode-runs/runs.jsonl)",
+    )
+    parser = argparse.ArgumentParser(prog=PROG, description="one summary line per opencode run")
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="SUBCOMMAND")
+    record = sub.add_parser("record", parents=[common], help="append one run line")
+    record.add_argument(
+        "--dir",
+        default=None,
+        help="run directory (default: --dir taken from the opencode arguments)",
+    )
+    record.add_argument("--rc", type=int, required=True, help="opencode exit code")
+    record.add_argument("--started", type=int, default=None, help="epoch seconds")
+    record.add_argument("--ended", type=int, default=None, help="epoch seconds")
+    record.add_argument("--try", dest="try_n", type=int, default=0)
+    record.add_argument("--resume-n", type=int, default=0)
+    record.add_argument(
+        "--base-commit", default="", help="git HEAD of the run dir, empty when not a repo"
+    )
+    record.add_argument("--branch", default="", help="git branch of the run dir")
+    record.add_argument(
+        "--guards", default="", help="comma/space separated guard ids, e.g. P01,P07"
+    )
+    mode = record.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--export", default=None, help="export JSON file that already exists"
+    )
+    mode.add_argument(
+        "--session-id",
+        default=None,
+        help="session to export now with `opencode export SID`",
+    )
+    record.add_argument(
+        "--export-out",
+        default=None,
+        help="file the export stdout is written to (with a non-empty --session-id; "
+        "ignored otherwise)",
+    )
+    outcome = sub.add_parser(
+        "outcome", parents=[common], help="append the pass/fail outcome of a recorded session"
+    )
+    outcome.add_argument("--session", required=True, help="session id, must start with ses_")
+    outcome.add_argument("--result", required=True, choices=("pass", "fail"))
+    outcome.add_argument(
+        "--record", default=None, help="record id (required when --result fail)"
+    )
+    outcome.add_argument("--note", default=None)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    oc_args = []
+    if argv[:1] == ["record"]:
+        rest = argv[1:]
+        if "--" not in rest:
+            usage_error("record: expected '--' followed by the opencode run arguments")
+        cut = rest.index("--")
+        oc_args = rest[cut + 1 :]
+        rest = rest[:cut]
+        args = build_parser().parse_args(["record", *rest])
+    else:
+        args = build_parser().parse_args(argv)
+    args.opencode_args = oc_args
+    if args.cmd == "record":
+        try:
+            cmd_record(args)
+        except Exception as exc:
+            print(f"{PROG}: {exc}", file=sys.stderr)
+        return 0
+    cmd_outcome(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
