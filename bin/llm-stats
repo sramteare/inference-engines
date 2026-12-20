@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """llm-stats - live dashboard for a running llama.cpp, Basalt or Maya server.
 
-Usage: llm-stats [--port 8000] [--port 8001 ...] [--host localhost] [--interval 1] [--once] [--engine auto] [--gpus auto]
+Usage: llm-stats [--port 8000] [--port 8001 ...] [--host localhost] [--interval 1] [--once] [--engine auto] [--gpus auto] [--color auto]
 --port may be repeated: every given port is its own block on one screen (blank line between, footer once at the end).
 --engine auto (default) detects the engine from /health and /v1/status, and re-detects if the server goes away or changes.
 --gpus auto (default) shows only the card(s) the server on --port holds (via ss, /proc and nvidia-smi, local --host only);
@@ -29,6 +29,7 @@ p.add_argument("--once", action="store_true")
 p.add_argument("--engine", choices=["auto", "llamacpp", "basalt", "maya"], default="auto")
 p.add_argument("--gpus", type=gpus_arg, default="auto")
 p.add_argument("--rediscover", default=None)   # the llm-serve to ask for the running servers; none = never
+p.add_argument("--color", choices=["auto", "always", "never"], default="auto")   # router view colour
 # parse_args() must NOT run at module level: importing the module under e.g. sys.argv = ["pytest", "-q"]
 # would exit with an argparse error. main() parses and calls configure(); these are just safe defaults.
 BASE = "http://localhost:8000"
@@ -48,6 +49,7 @@ CFG_AUTO = True                # --engine auto at start: a target for a new port
 INITIAL = []                   # the ports given at start: the fallback when llm-serve finds nothing
 LAST_DISCOVER = None           # monotonic time of the last --ports run (None = run on the first frame)
 PIDS = {}                      # port -> pid last seen on it: another pid on a port = another server
+COLOR_ON = False               # router view colour: configure() applies --color, the tests set it
 STATE_KEYS = ("BASE", "PORT", "ENGINE", "AUTO", "LAST_DETECT", "PREV", "GPU_CACHE", "GPU_CACHE_AT",
               "GPU_FLAGS", "GPU_FLAGS_AT", "GPU_FLAGS_MODEL", "TOT")
 
@@ -78,7 +80,11 @@ def configure(a):
     """Apply parsed options to the module globals; called by main() when run as a script.
     Every --port gets its own state dict; the globals then hold the first target's state."""
     global HOST, GPU_OPTION, PORTS, ONCE, REDISCOVER, CFG_ENGINE, CFG_AUTO, INITIAL, LAST_DISCOVER, PIDS
+    global COLOR_ON
     HOST, GPU_OPTION, ONCE = a.host, a.gpus, a.once
+    color = getattr(a, "color", "auto")   # --color auto: on only on a terminal with NO_COLOR unset
+    COLOR_ON = (color == "always") if color in ("always", "never") else \
+        (color == "auto" and sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
     engine = None if a.engine == "auto" else a.engine
     auto = a.engine == "auto"
     targets = []
@@ -456,10 +462,12 @@ def server_gpu_flags(port):
 
 
 def server_cards():
-    """The Basalt router's /v1/cards: {card index: {"reserved_by": holder or None, "residents": [names]}}.
-    "residents" are the models on that card, a name starting with "hold:" a GPU job holding it, and
-    "reserved_by" names the holder. None when the read fails or the body is unusable (an older Basalt
-    answers 404), so every caller falls back to what it prints without it."""
+    """The Basalt router's /v1/cards: {card index: {"reserved_by": holder or None, "residents": [names],
+    "free_mib": free MiB or None}}. "residents" are the models on that card, a name starting with "hold:"
+    a GPU job holding it, "reserved_by" names the holder, and "free_mib" is the card's free memory. None
+    when the read fails or the body is unusable (an older Basalt answers 404), so every caller falls back
+    to what it prints without it. The single-resident view reads only reserved_by/residents; the router
+    view adds free_mib for its per-card free column."""
     try:
         j = get("/v1/cards")
         j = j if isinstance(j, dict) else {}   # tolerate a malformed body: keep only dict entries
@@ -473,8 +481,9 @@ def server_cards():
             res = c.get("residents")
             res = [n for n in res if isinstance(n, str) and n] if isinstance(res, list) else []
             holder = c.get("reserved_by")
+            free = c.get("free_mib")
             out[i] = {"reserved_by": holder if isinstance(holder, str) and holder else None,
-                      "residents": res}
+                      "residents": res, "free_mib": free if is_num(free) else None}
         return out or None
     except Exception:
         return None
@@ -830,6 +839,42 @@ def k_field(v, cap):
     return f"{k:5.1f}k" if k < 999.95 else f"{k:5.0f}k"
 
 
+def k4(v):
+    """A token count in about four characters for the router view's one-line slot rows: below 1000
+    the whole number, below 10000 one decimal plus "k" (9.9k), below a million the whole k (127k),
+    else one decimal plus "M" (1.5M); a dash when the value is missing or not a number. The tiers
+    round, so a count just under a boundary can render one character over (9999 -> "10.0k"); the
+    column right-aligns whatever comes back and the fit rule keeps the line within 80."""
+    if not is_num(v):
+        return "-"
+    if v < 1000:
+        return str(int(v))
+    if v < 10000:
+        return f"{v / 1000:.1f}k"
+    if v < 1000000:
+        return f"{v / 1000:.0f}k"
+    return f"{v / 1000000:.1f}M"
+
+
+def slot_ttft(v):
+    """The old slot_last's ttft tiers in the 5-char column of the router slot line: "0.02s",
+    "12.3s", "123s", ">999s"; None when the value is missing or not a number."""
+    if not is_num(v):
+        return None
+    v = max(0.0, v)
+    return f"{v:.2f}s" if v < 10 else f"{v:.1f}s" if v < 100 \
+        else f"{v:.0f}s" if v < 999.5 else ">999s"
+
+
+def slot_rate(v):
+    """The router slot line's rate column: one decimal below 1000, whole from there up; None when
+    the value is missing or not a number."""
+    if not is_num(v):
+        return None
+    v = max(0.0, v)
+    return f"{v:.1f}" if v < 1000 else f"{v:.0f}"
+
+
 def rec_owner(r, start_slot, resident, first_cards):
     """The (resident, cards, slot) a finished record belongs to, and whether its start time named the row
     (True) or its slot number did (False). Basalt's own "slot" field is only the lowest free index unless
@@ -907,6 +952,18 @@ def row_cards(s):
     if any(isinstance(x, bool) or not isinstance(x, int) for x in c):
         return None
     return tuple(c)
+
+
+def rec_fits_row(rec, s):
+    """Whether a finished record's size matches an idle row's context: a slot's context after a request is
+    about that request's prompt_tokens + output_tokens, so the record fits the row when both numbers are
+    present and the two are within max(256, 2% of ctx_used) of each other. Basalt's record "slot" field is
+    often only the lowest free slot index, so this size -- not the slot number -- is what says which idle
+    row a record really ran on."""
+    p, o, u = rec.get("prompt_tokens"), rec.get("output_tokens"), s.get("ctx_used")
+    if not (is_num(p) and is_num(o) and is_num(u)):
+        return False
+    return abs((p + o) - u) <= max(256.0, 0.02 * u)
 
 
 def row_key(s):
@@ -1182,6 +1239,10 @@ def render():
             if len(line) > 80:
                 line = line[:79] + "~"
         return line + hint
+    if (ENGINE == "basalt" and isinstance(eng, dict) and isinstance(eng.get("models"), list)
+            and sum(1 for x in eng["models"] if isinstance(x, dict)) >= 2
+            and server_cards() is not None):
+        return render_router(eng)   # the Flowtilla router: several models on one port, each with its own view
     model, ctx, models = server_info()
     try:
         slots = get("/slots")
@@ -1508,22 +1569,7 @@ def render():
             # a batch window several slots share counts its lookups for each, so only the fractions
             # are shown, not lookups a second; an idle row keeps the stale split of its last request
             # (with lookups_s reset to 0), so only the busy rows' hit dicts count here
-            hits = []
-            if is_num(et):   # an engine reporting no expert_total has no routed experts to place
-                for row in busy:   # the labelled model's busy rows only: another resident's hits are not its
-                    h = row.get("hit")
-                    if isinstance(h, dict) and all(is_num(h.get(k)) for k in ("vram", "peer", "cpu")):
-                        hits.append(h)
-            def lw(h):   # a row's lookup weight: only a usable positive lookups_s counts
-                ls = h.get("lookups_s")
-                return ls if is_num(ls) and ls > 0 else None
-            wsum = sum(lw(h) for h in hits if lw(h) is not None)
-            if wsum > 0:   # a row without a usable lookups_s weighs nothing against the ones that have
-                fr = [sum(h.get(k) * (lw(h) or 0) for h in hits) / wsum for k in ("vram", "peer", "cpu")]
-            elif hits:   # no row has a usable lookups_s: every row weighs the same 1
-                fr = [sum(h.get(k) for h in hits) / len(hits) for k in ("vram", "peer", "cpu")]
-            else:
-                fr = [None, None, None]
+            fr = experts_fractions(busy if is_num(et) else [])   # an engine with no expert_total places none
 
             def exp(v):   # one Experts fraction, or a dash in the very same 6-char width
                 return f"{v * 100:5.1f}%" if v is not None else f"{'-':>6}"
@@ -1677,6 +1723,738 @@ def render():
     return "\n".join(ln if "\033" in ln or len(ln) <= 80 else ln[:79] + "~" for ln in lines)
 
 
+TAG_COLORS = ("#56B4E9", "#E69F00", "#CC79A7", "#0072B2")   # Okabe-Ito, the router tags' colours
+
+
+def _style_code(style):
+    """One segment style as its ANSI prefix: dim, val, busy (#F0E442), hit (#009E73), miss
+    (#D55E00) or tag:<#rrggbb>; None for a style that colours nothing."""
+    if style == "dim":
+        return "\033[2m"
+    if style == "val":
+        return "\033[97m"
+    if style == "busy":
+        return "\033[38;2;240;228;66m"
+    if style == "hit":
+        return "\033[38;2;0;158;115m"
+    if style == "miss":
+        return "\033[38;2;213;94;0m"
+    if isinstance(style, str) and style.startswith("tag:"):
+        h = style[4:].lstrip("#")
+        return f"\033[38;2;{int(h[0:2], 16)};{int(h[2:4], 16)};{int(h[4:6], 16)}m"
+    return None
+
+
+def seg_plain(segs):
+    """The plain text a segment list joins to: width checks and "~" cuts always happen here,
+    before any colouring, so a coloured line's visible width equals its plain width."""
+    return "".join(t for t, _ in segs)
+
+
+def seg_join(segs):
+    """[(text, style)] as one line: the plain text exactly when COLOR_ON is off, else every styled
+    segment wrapped in its colour and closed with \033[0m. Colour is never the only signal: the
+    plain text carries every tag, symbol and figure on its own."""
+    if not COLOR_ON:
+        return seg_plain(segs)
+    out = []
+    for t, s in segs:
+        if not t:
+            continue
+        code = _style_code(s) if s else None
+        out.append(f"{code}{t}\033[0m" if code else t)
+    return "".join(out)
+
+
+def _v(s):
+    """A segment for a value cell: bright when it carries a number, plain when it is only a dash."""
+    return (s, "val" if s.strip() != "-" else None)
+
+
+def router_tags(models):
+    """One letter per configured model, in /v1/models order so it stays stable while models load
+    and unload: the first letter of the name, upper case; when taken, the next letter of the name
+    not yet taken; else the first unused digit. Returns ({name: tag}, [names in that order]) -- the
+    order also picks each model's colour from TAG_COLORS."""
+    used, tags, order = set(), {}, []
+    for m in models:
+        name = m.get("id") if isinstance(m, dict) else None
+        if not (isinstance(name, str) and name) or name in tags:
+            continue
+        tag = next((c.upper() for c in name if c.isalpha() and c.upper() not in used), None)
+        if tag is None:
+            tag = next((str(d) for d in range(10) if str(d) not in used), None)
+        if tag is None:   # more models than letters and digits: no tag left to give
+            continue
+        used.add(tag)
+        tags[name] = tag
+        order.append(name)
+    return tags, order
+
+
+def fmt_router_rate(v):
+    """The router table's Prefill/Generate figure: below 1000 a whole tok/s, else one-decimal k; a dash
+    when there is no data. Kept apart from fmt_rate()'s last/avg pair: the router view shows only the
+    average over the whole router uptime."""
+    if not is_num(v):
+        return "-"
+    return f"{v:.0f}/s" if v < 1000 else f"{v / 1000:.1f}k/s"
+
+
+def experts_fractions(busy_rows):
+    """The (vram, peer, cpu) expert-lookup fractions the given busy rows' hit dicts weigh to, exactly as
+    the Basalt view has always computed them: a row's hit counts only when it carries all three usable
+    numbers, and its lookups_s weighs it unless missing or not positive; rows without a usable lookups_s
+    then weigh the same 1, and no usable row at all names no split ([None, None, None]). Shared by the
+    single-resident view and the router view so both place the experts the same way."""
+    hits = []
+    for row in busy_rows:
+        h = row.get("hit") if isinstance(row, dict) else None
+        if isinstance(h, dict) and all(is_num(h.get(k)) for k in ("vram", "peer", "cpu")):
+            hits.append(h)
+
+    def lw(h):   # a row's lookup weight: only a usable positive lookups_s counts
+        ls = h.get("lookups_s")
+        return ls if is_num(ls) and ls > 0 else None
+
+    wsum = sum(lw(h) for h in hits if lw(h) is not None)
+    if wsum > 0:   # a row without a usable lookups_s weighs nothing against the ones that have
+        return [sum(h.get(k) * (lw(h) or 0) for h in hits) / wsum for k in ("vram", "peer", "cpu")]
+    if hits:   # no row has a usable lookups_s: every row weighs the same 1
+        return [sum(h.get(k) for h in hits) / len(hits) for k in ("vram", "peer", "cpu")]
+    return [None, None, None]
+
+
+def router_fetch(eng):
+    """Everything the router view draws, fetched once and kept apart from the layout so the tests need no
+    HTTP: the unqualified /metrics (eng), the configured models (eng's own "models" list, or /v1/models
+    when it has none), every model's own /metrics?model= block (unloaded models answer it too), the
+    /v1/cards map and the /slots rows. A fetch that fails leaves its key empty, never raises."""
+    models = eng.get("models") if isinstance(eng, dict) else None
+    models = [x for x in models if isinstance(x, dict)] if isinstance(models, list) else []
+    if not models:   # eng named no usable model: /v1/models is the router's other list of them
+        try:
+            raw = get("/v1/models").get("data")
+            models = [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+        except Exception:
+            models = []
+    blocks = {}
+    for mdl in models:
+        name = mdl.get("id")
+        if isinstance(name, str) and name:
+            blocks[name] = resident_block(name)   # None when that model's own block cannot be read
+    try:
+        slots = get("/slots")
+        slots = slots if isinstance(slots, list) else []
+    except Exception:
+        slots = []
+    return {"metrics": eng if isinstance(eng, dict) else {}, "models": models,
+            "cards": server_cards(), "blocks": blocks, "slots": slots}
+
+
+def router_rows(data):
+    """One row per configured model, in display order: the loaded models first in the order of the card
+    they first sit on, then the rest in /v1/models order. Every figure comes from that model's own block;
+    a model whose block is missing or not a dict shows "-" in its figure columns, never another model's.
+    Returns [{name, state, cards, busy, queue, prefill, generate, reqs, cache}, ...]."""
+    metrics = data.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    models = data.get("models")
+    models = models if isinstance(models, list) else []
+    cards = data.get("cards")
+    cards = cards if isinstance(cards, dict) else {}
+    blocks = data.get("blocks")
+    blocks = blocks if isinstance(blocks, dict) else {}
+    swap = metrics.get("swap")
+    swap = swap if isinstance(swap, dict) else None
+
+    residents = {}   # card index -> the model ids sitting on it, for the Card column and the ordering
+    for idx, c in cards.items():
+        if isinstance(c, dict):
+            res = c.get("residents")
+            residents[idx] = [n for n in res if isinstance(n, str)] if isinstance(res, list) else []
+
+    def cards_on(name):
+        idxs = sorted(i for i, res in residents.items() if name in res)
+        return idxs
+
+    entries = []
+    seen = set()   # a duplicated model id: keep the first entry, drop the rest
+    for v1i, mdl in enumerate(models):
+        if not isinstance(mdl, dict):
+            continue
+        name = mdl.get("id")
+        if not (isinstance(name, str) and name) or name in seen:
+            continue
+        seen.add(name)
+        status = mdl.get("status")
+        status = status.get("value") if isinstance(status, dict) else None
+        asleep = bool(mdl.get("asleep"))
+        loaded = status == "loaded"
+        blk = blocks.get(name)
+        blk = blk if isinstance(blk, dict) else None
+        live = blk.get("live") if blk else None
+        live = live if isinstance(live, dict) else {}
+
+        # State: a swap in flight names the model it loads "loading" only while its phase is
+        # "loading" and the model it unloads "unloading" only while its phase is "unloading"; during
+        # the other phase the named model keeps its own state. Then asleep, then the /v1/models
+        # status, then the model's own live.state under Basalt's names.
+        if swap and swap.get("to") == name and swap.get("phase") == "loading":
+            state = "loading"
+        elif swap and swap.get("from") == name and swap.get("phase") == "unloading":
+            state = "unloading"
+        elif asleep:
+            state = "asleep"
+        elif not loaded:
+            state = status if isinstance(status, str) else "-"
+        elif blk is None:
+            state = "-"
+        else:
+            ls = live.get("state")
+            # a state that is not a string (a list, say) is unknown, never a dict key: .get() would
+            # raise TypeError on an unhashable value
+            state = {"generating": "decode", "reading": "prefill"}.get(ls, ls) \
+                if isinstance(ls, str) else "-"
+
+        idxs = cards_on(name)
+        card_col = ",".join(str(i) for i in idxs) if idxs else "-"
+        if len(card_col) > 5:   # the GPU column is 5 wide: a longer list shows first card + "+N"
+            card_col = f"{idxs[0]}+{len(idxs) - 1}"
+
+        sl = live.get("slots")
+        sl = sl if isinstance(sl, dict) else {}
+        act, tot = sl.get("active"), sl.get("total")
+        busy = f"{num(act)}/{num(tot)}" if (loaded and blk is not None and is_num(act) and is_num(tot)) else "-"
+        act_n = act if (loaded and blk is not None and is_num(act)) else None   # the header's busy sum
+        tot_n = tot if (loaded and blk is not None and is_num(tot)) else None
+
+        q = live.get("queued")
+        if blk is not None and is_num(q):
+            queue = "-" if (not loaded and q == 0) else (f"{int(q)}" if float(q).is_integer() else f"{q}")
+        else:
+            queue = "-"
+        # the header's engine-side queue sum: this block's own waiting turns, the router turns its
+        # live.queue lists dropped (they are counted once, from the unqualified /metrics, in the header)
+        qlist = live.get("queue")
+        qlen = len(qlist) if isinstance(qlist, list) else 0
+        qnum = max(0, q - qlen) if blk is not None and is_num(q) else None
+
+        totals = blk.get("totals") if blk is not None else None
+        totals = totals if isinstance(totals, dict) else {}
+        cache_pct = None
+        prefill = generate = cache = reqs = "-"
+        try:
+            if blk is not None and loaded:   # a not-loaded model dashes its figures but keeps its REQS
+                prompt, reused = totals.get("prompt"), totals.get("reused")
+                prompt_ms, written, decode_ms = totals.get("prompt_ms"), totals.get("written"), totals.get("decode_ms")
+                # the two averages straight off the block's own totals: rate() would write the shared
+                # PREV["prompt_tokens_total"] and friends, mixing every model's figures into the old view's
+                prefill = fmt_router_rate((prompt - (reused if is_num(reused) else 0)) / (prompt_ms / 1000)
+                                          if is_num(prompt) and is_num(prompt_ms) and prompt_ms > 0 else None)
+                generate = fmt_router_rate(written / (decode_ms / 1000)
+                                           if is_num(written) and is_num(decode_ms) and decode_ms > 0 else None)
+                if is_num(prompt) and prompt > 0:
+                    cache_pct = round((reused or 0) / prompt * 100)
+                    cache = f"{cache_pct}%"
+            reqs = totals.get("requests")
+            reqs = f"{int(reqs)}" if is_num(reqs) and float(reqs).is_integer() else (f"{reqs}" if is_num(reqs) else "-")
+        except Exception:
+            # a malformed block (a totals field of the wrong type and the like): treat it as missing for
+            # its row, dashes in every figure column, never a crash that would exit the dashboard
+            prefill = generate = cache = reqs = "-"
+            cache_pct = None
+
+        entries.append((loaded, idxs[0] if idxs else None, v1i,
+                        {"name": name, "state": state, "cards": card_col, "busy": busy,
+                         "queue": queue, "prefill": prefill, "generate": generate,
+                         "reqs": reqs, "cache": cache, "cache_pct": cache_pct,
+                         "loaded": loaded, "act": act_n, "tot": tot_n, "qnum": qnum}))
+
+    def order_key(e):   # loaded models by the card they first sit on (none last), the rest in /v1/models order
+        loaded, first, v1i, _ = e
+        return (1, 0, v1i) if not loaded else (0, first if first is not None else 10 ** 9, v1i)
+
+    entries.sort(key=order_key)
+    return [e[3] for e in entries]
+
+
+def router_last_req(blk, sid):
+    """The newest finished request of the block that ran on slot sid -- the block's requests list is
+    newest first, so the first match is the newest one. None when the block names none (or is absent)."""
+    if isinstance(sid, bool) or not isinstance(sid, (int, str)):
+        return None
+    recs = blk.get("requests") if isinstance(blk, dict) else None
+    for r in recs if isinstance(recs, list) else []:
+        if isinstance(r, dict) and r.get("slot") == sid:
+            return r
+    return None
+
+
+def swap_now_segs(swap, tag_segs):
+    """A swap running in the unqualified /metrics as segments: "now [G]→[Q] loading 8.2s, 2 waiting"
+    -- no from part when the swap names none, no ", N waiting" unless N > 0."""
+    segs = [("now ", "dim")]
+    frm, to = swap.get("from"), swap.get("to")
+    if isinstance(frm, str) and frm:
+        segs += tag_segs(frm)
+    segs += [("→", None)] + tag_segs(to if isinstance(to, str) and to else "?")
+    phase = swap.get("phase")
+    if isinstance(phase, str) and phase:
+        segs += [(" ", None), (phase, None)]
+    el = swap.get("elapsed_s")
+    if is_num(el):
+        segs += [(" ", None), (f"{round(el, 1)}s", "val")]
+    w = swap.get("waiting")
+    if is_num(w) and w > 0:
+        segs += [(", ", None), (f"{int(w)}", "val"), (" waiting", "dim")]
+    return segs
+
+
+def swap_op_segs(ops, tag_segs, now):
+    """The newest swap-history op as segments, model names replaced by their tags (an untagged name
+    cut to 12): running "<HH:MM> [X] loading →<cards> <n>s so far" (unloading: no arrow), a re-place
+    "<HH:MM> [D] 0,1→1 for [G] 30.3s" (the "for" from the unload op, left out when none), a plain
+    "<HH:MM> [D] load →1 25.0s" / "<HH:MM> [G] unload 1 for [D] 0.5s", " FAILED" when the result
+    is not "ok"."""
+    if not ops:
+        return None
+    op = ops[0]
+    at = op.get("at")
+    kind = op.get("kind") or "?"
+    cards = op.get("cards") or ()
+    cardstr = ",".join(str(c) for c in cards)
+    segs = []
+    if at is not None:
+        segs += [(time.strftime("%H:%M", time.localtime(at)), "val"), (" ", None)]
+    segs += tag_segs(op.get("model") or "?")
+    if op.get("running"):
+        segs += [(" unloading ", None)] if kind == "unload" else [(" loading →", None)]
+        segs += [(cardstr, "val")]
+        if at is not None and is_num(now):
+            segs += [(" ", None), (f"{round(now - at, 1)}s", "val"), (" so far", None)]
+        return segs
+    replace_of = swap_replace_of(ops)
+    if replace_of is not None:
+        rcards = ",".join(str(c) for c in (replace_of.get("cards") or ()))
+        segs += [(" ", None), (rcards, "val"), ("→", None), (cardstr, "val")]
+        if replace_of.get("for"):
+            segs += [(" for ", None)] + tag_segs(replace_of["for"])
+        if is_num(replace_of.get("duration_s")) and is_num(op.get("duration_s")):
+            segs += [(" ", None),
+                     (f"{round(replace_of['duration_s'] + op['duration_s'], 1)}s", "val")]
+        return segs
+    segs += [(" " + kind, None)]
+    if kind == "unload":
+        segs += [(" ", None), (cardstr, "val")]
+    else:
+        segs += [(" →", None), (cardstr, "val")]
+    if op.get("for"):
+        segs += [(" for ", None)] + tag_segs(op["for"])
+    if is_num(op.get("duration_s")):
+        segs += [(" ", None), (f"{round(op['duration_s'], 1)}s", "val")]
+    if op.get("result") != "ok":
+        segs += [(" FAILED", None)]
+    return segs
+
+
+def router_lines(data, history=None, now=None):
+    """The whole router frame, layout E, as a list of lines: the header, the model table, the GPU and
+    swap lines, one group per loaded model (every in-use slot ONE line, its unused slots folded
+    into one), and the footer. history is the newest-first swap ops list swap_history() returns,
+    used when no swap runs now; now (an epoch) feeds the header clock and a running op. Every line
+    is kept within 80 columns: widths and "~" cuts happen on the plain text before colouring, so a
+    coloured line's visible width equals its plain width."""
+    metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+    models_raw = data.get("models")   # not a list -> no models at all
+    models = [m for m in models_raw
+              if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id")] \
+        if isinstance(models_raw, list) else []
+    cards = data.get("cards") if isinstance(data.get("cards"), dict) else {}
+    blocks = data.get("blocks") if isinstance(data.get("blocks"), dict) else {}
+    slots = data.get("slots") if isinstance(data.get("slots"), list) else []
+    if now is None:
+        now = time.time()
+    rows = router_rows(data)
+    tags, order = router_tags(models)
+    colors = {name: TAG_COLORS[i % len(TAG_COLORS)] for i, name in enumerate(order)}
+    held = PREV.setdefault("router_last", {})   # the newest record per (model, cards, slot): the
+                                                # router keeps only ~12 records per model, hold them
+    prev_cards = PREV.setdefault("router_cards", {})   # model -> its set of cards the last frame: a
+    prev_since = PREV.setdefault("router_since", {})   # model -> its block's totals.since the last frame
+    # a busy row carries its start time as "started" and a finished record's "time" equals that start,
+    # so this map recovers the row a record really ran on: Basalt's record "slot" field is often only
+    # the lowest free index, not the slot that ran it. Filled from every busy row each frame, the
+    # newest 64 starts only: the map may not grow with the uptime.
+    router_start = PREV.setdefault("router_start", {})
+    for s in slots:
+        if isinstance(s, dict) and s.get("is_processing"):
+            t = s.get("started")
+            if is_num(t):
+                router_start[t] = (row_resident(s), row_cards(s), s.get("id"))
+    while len(router_start) > 64:
+        del router_start[min(router_start)]
+    lines = []
+
+    def add(segs):
+        plain = seg_plain(segs)
+        if len(plain) > 80:   # the frame's one hard rule: no line past 80 columns, a "~" tail
+            lines.append(plain[:79] + "~")
+        else:
+            lines.append(seg_join(segs))
+
+    def tag_segs(name):
+        """One model's name as swap-event text: its tag in the model's colour, or the name cut to
+        12 characters with a "~" when it has no tag."""
+        t = tags.get(name)
+        if t:
+            return [(f"[{t}]", f"tag:{colors[name]}")]
+        return [(_cut(name, 12), None)]
+
+    # header: the port, the clock from `now`, the busy/queue sums over the configured models and
+    # the router's own startup summary
+    act = sum(r["act"] for r in rows if r["act"] is not None)
+    tot = sum(r["tot"] for r in rows if r["tot"] is not None)
+    qsum = sum(r["qnum"] for r in rows if r["qnum"] is not None)
+    ulive = metrics.get("live")   # the router's own waiting turns: the unqualified live.queue, once
+    ulive = ulive if isinstance(ulive, dict) else {}
+    uq = ulive.get("queue")
+    qsum += len(uq) if isinstance(uq, list) else 0
+    q_s = f"{int(qsum)}" if float(qsum).is_integer() else f"{qsum}"
+    startup = metrics.get("startup")
+    startup = startup if isinstance(startup, dict) else {}
+    failed = startup.get("failed")
+    failed = failed if isinstance(failed, list) else []
+    s_checked, s_total = startup.get("checked"), startup.get("total")
+    word = "ready" if startup.get("state") == "ready" else "starting"
+    st_segs = []
+    if is_num(s_checked) and is_num(s_total):
+        st_segs = [(word, "dim"), (f" {int(s_checked)}/{int(s_total)}", "val")]
+    elif startup:
+        st_segs = [(word, "dim")]
+    if failed:
+        st_segs += [(" (", None), (f"{len(failed)}", "val"), (" failed)", None)]
+    hsegs = [("Router ", None), (f":{PORT}", "val"), ("  ", None),
+             (time.strftime("%H:%M:%S", time.localtime(now)), "val"), ("  ", None),
+             ("busy ", "dim"), (f"{act}/{tot}", "val"), ("  ", None),
+             ("queue ", "dim"), (q_s, "val")]
+    if st_segs:
+        hsegs += [("  ", None)] + st_segs
+    add(hsegs)
+
+    # the model table: one row per configured model, every figure the model's own; the figure
+    # columns right-aligned with their headings over them, MODEL/STATE/GPU left-aligned
+    add([("    ", None), ("MODEL".ljust(21) + "STATE".ljust(13) + "GPU".ljust(5)
+          + "BUSY".rjust(5) + " " + "PREFILL".rjust(8) + " " + "GEN".rjust(8) + " "
+          + "CACHE".rjust(5) + " " + "REQS".rjust(5), "dim")])
+    for r in rows:
+        name = r["name"]
+        state = r["state"]
+        sym = "●" if state in ("decode", "prefill", "idle", "loading", "unloading") else "○"
+        pct = r.get("cache_pct")
+        cache_style = ("hit" if pct >= 50 else "miss") if pct is not None else None
+        cell = _cut(f"{sym} {state}", 12).ljust(12)
+        # the busy style is activity alone: loading/unloading/decode/prefill keep it, every other
+        # state (idle, unloaded, asleep, ...) gets a dim symbol and a plain word
+        csegs = ([(cell, "busy")] if state in ("decode", "prefill", "loading", "unloading")
+                 else [(cell[0], "dim"), (cell[1:], None)])
+        add([(f"[{tags.get(name, '?')}]", f"tag:{colors[name]}" if name in colors else None),
+             (" ", None), (_cut(name, 20).ljust(20), None), (" ", None),
+             *csegs, (" ", None),
+             (_v(r["cards"].ljust(5))),
+             (_v(r["busy"].rjust(5))), (" ", None),
+             (_v(r["prefill"].rjust(8))), (" ", None),
+             (_v(r["generate"].rjust(8))), (" ", None),
+             (r["cache"].rjust(5), cache_style), (" ", None),
+             _v(r["reqs"].rjust(5))])
+
+    # the GPU line: one segment per /v1/cards card in index order, then the swap event -- on the
+    # same line when the whole thing fits 80 columns, the swap part on its own next line when not
+    gpus = {}
+    hw = metrics.get("hardware")
+    for g in (hw.get("gpus") if isinstance(hw, dict) else None) or []:
+        if isinstance(g, dict) and is_num(g.get("index")):
+            gpus[int(g["index"])] = g
+    gsegs = []
+    for i, idx in enumerate(sorted(k for k in cards if isinstance(k, int) and not isinstance(k, bool))):
+        if i:
+            gsegs.append(("  ", None))
+        c = cards[idx] if isinstance(cards.get(idx), dict) else {}
+        g = gpus.get(idx) or {}
+        gsegs += [("GPU", "dim"), (str(idx), "val"), (" ", None)]
+        util = g.get("util")
+        if is_num(util):
+            gsegs += [(f"{int(util)}", "val"), ("%", "dim")]
+        else:
+            gsegs.append(("-", None))
+        gsegs.append((" ", None))
+        mu, mt = g.get("mem_used"), g.get("mem_total")
+        if is_num(mu) and is_num(mt):
+            gsegs += [(str(int(mu / 2 ** 30)), "val"), ("/", None),
+                      (str(int(mt / 2 ** 30)), "val"), ("G", "dim")]
+        else:
+            gsegs.append(("-", None))
+        gsegs.append((" ", None))
+        tsegs = []
+        holder = c.get("reserved_by")
+        if isinstance(holder, str) and holder:
+            tsegs += [("held:", "dim"), (holder, None)]
+        for rn in [x for x in (c.get("residents") or [])
+                   if isinstance(x, str) and x and not x.startswith("hold:")]:
+            tsegs += tag_segs(rn)
+        gsegs += tsegs if tsegs else [("-", None)]
+    swap = metrics.get("swap")
+    swap = swap if isinstance(swap, dict) else None
+    ssegs = None
+    if swap is not None:
+        ssegs = [("swap ", "dim")] + swap_now_segs(swap, tag_segs)
+    elif history:
+        ssegs = [("swap ", "dim")] + swap_op_segs(history, tag_segs, now)
+    if gsegs and ssegs is not None:
+        if len(seg_plain(gsegs)) + 3 + len(seg_plain(ssegs)) <= 80:
+            add(gsegs + [("   ", None)] + ssegs)
+        else:
+            add(gsegs)
+            add(ssegs)
+    elif gsegs:
+        add(gsegs)
+
+    add([("-" * 72, "dim")])
+
+    def rec_key(rec):
+        """A stable identity for a finished record across frames: its "id" when it has one, else a
+        content key -- so a held copy of a record placed again this frame is seen to be the same."""
+        if isinstance(rec, dict):
+            rid = rec.get("id")
+            if isinstance(rid, str) and rid:
+                return ("id", rid)
+            return ("rec", rec.get("time"), rec.get("slot"), rec.get("prompt_tokens"),
+                    rec.get("output_tokens"), rec.get("decode_tok_s"))
+        return ("none",)
+
+    # the slot groups: one per loaded model in table order, its rows in /slots order; an in-use
+    # slot is ONE line (gutter, id, state, used/ctx, bar, in/cached, then the record's figures
+    # when idle or the row's when busy), the model's unused slots fold into one line at the end
+    for r in rows:
+        name = r["name"]
+        if not r.get("loaded"):
+            continue
+        blk = blocks.get(name)
+        blk = blk if isinstance(blk, dict) else {}
+        my = [s for s in slots if row_resident(s) == name]
+        # a re-place (the model's set of cards changed) or a router restart (its block's totals.since
+        # changed) means the held records are from the previous placement or the previous run: clear them
+        my_cards = frozenset(idx for idx, c in cards.items()
+                             if isinstance(c, dict) and isinstance(c.get("residents"), list)
+                             and name in c["residents"])
+        btot = blk.get("totals")
+        since = btot.get("since") if isinstance(btot, dict) else None
+        if (name in prev_cards and prev_cards[name] != my_cards) or \
+                (name in prev_since and prev_since[name] != since):
+            for k in [k for k in held if k[0] == name]:
+                del held[k]
+        prev_cards[name] = my_cards
+        prev_since[name] = since
+        if not my:
+            continue
+        tag = tags.get(name, "?")
+        col = f"tag:{colors[name]}" if name in colors else None
+        replicas = len({row_cards(s) for s in my}) > 1
+        # this frame's records placed on the model's rows, three passes, newest record first in each:
+        # a record whose "time" is a start time the map learned from a busy row belongs to that row
+        # ("by time"); otherwise the size match puts it on an IDLE row whose context is about its
+        # prompt + output tokens -- a record whose own slot number names a fitting row prefers that
+        # row, else the first fitting row in /slots order; and only then "by slot number", on the
+        # first IDLE row with that id when the record fits it. A record that fits no row is not placed.
+        # Each record is placed on exactly one row, each row takes its newest record, and a row a start
+        # time named is never filled again.
+        recs = blk.get("requests")
+        recs = recs if isinstance(recs, list) else []
+        # slot id -> (cards, sid) of the first IDLE row with that id, /slots order: a BUSY row shows
+        # its own live figures, so a slot-number record never lands on one -- it falls to the first
+        # idle row of that model with the id; row_of holds the same rows under their (cards, sid) key,
+        # for the size match to read ctx_used off
+        first_row_of = {}
+        row_of = {}
+        for s in my:
+            sid = s.get("id")
+            if isinstance(sid, (int, str)) and not isinstance(sid, bool) \
+                    and not s.get("is_processing"):
+                key = (row_cards(s), sid)
+                row_of.setdefault(key, s)
+                if sid not in first_row_of:
+                    first_row_of[sid] = key
+        fresh = {}   # (cards, sid) -> the record placed on that row this frame
+        placed = set()   # ids of the records already placed on a row this frame
+        timed = set()   # rows a start time named this frame
+        for rec in recs:   # by time first, newest first: each row's first is its newest
+            if not isinstance(rec, dict) or id(rec) in placed:
+                continue
+            t = rec.get("time")
+            if not (is_num(t) and t in router_start):
+                continue
+            m2, c2, id2 = router_start[t]
+            if m2 != name:
+                continue
+            placed.add(id(rec))
+            timed.add((c2, id2))
+            if (c2, id2) not in fresh:
+                fresh[(c2, id2)] = rec
+        for rec in recs:   # by size next: the record's context after it is about its prompt + output
+            # tokens, so it fits the idle row whose ctx_used is within max(256, 2%) of that sum; a row
+            # a start time named or an earlier record filled is never a target, and the scan skips empty
+            # slots -- ctx_used 0 held no context, so they stay folded unless a record named to them
+            # fits one
+            if not isinstance(rec, dict) or id(rec) in placed:
+                continue
+            rs = rec.get("slot")
+            target = None
+            if isinstance(rs, (int, str)) and not isinstance(rs, bool):
+                named = first_row_of.get(rs)
+                if named is not None and named not in timed and named not in fresh \
+                        and rec_fits_row(rec, row_of[named]):
+                    target = named
+            if target is None:
+                for s in my:
+                    sid = s.get("id")
+                    used = s.get("ctx_used")
+                    if not (isinstance(sid, (int, str)) and not isinstance(sid, bool)) \
+                            or s.get("is_processing") or not (is_num(used) and used > 0):
+                        continue
+                    key = (row_cards(s), sid)
+                    if key in timed or key in fresh:
+                        continue
+                    if rec_fits_row(rec, s):
+                        target = key
+                        break
+            if target is not None:
+                placed.add(id(rec))
+                fresh[target] = rec
+        for rec in recs:   # then by slot number, and only when the record fits that row: the first idle
+            # row with that id, never a timed row; a record that fits no row is not placed at all
+            if not isinstance(rec, dict) or id(rec) in placed:
+                continue
+            rs = rec.get("slot")
+            if isinstance(rs, bool) or not isinstance(rs, (int, str)):
+                continue
+            target = first_row_of.get(rs)
+            if target is None or target in timed or target in fresh:
+                continue
+            if not rec_fits_row(rec, row_of[target]):
+                continue
+            placed.add(id(rec))
+            fresh[target] = rec
+        # records placed on a row this frame: drop their held copies under the other rows' keys, so
+        # the same record is never shown on two rows -- a re-place moves it to its new row, and a
+        # later removal of the record leaves exactly one copy behind
+        for rec in fresh.values():
+            rk = rec_key(rec)
+            for k in [k for k in held if k[0] == name and rec_key(held[k]) == rk]:
+                del held[k]
+        unused = []
+        for s in my:
+            sid = s.get("id")
+            rc = row_cards(s)
+            ok_id = isinstance(sid, (int, str)) and not isinstance(sid, bool)
+            rec = None
+            if ok_id:
+                key = (name, rc, sid)
+                rec = fresh.get((rc, sid))
+                if rec is not None:
+                    held[key] = rec   # hold it: the block lists only the newest ~12 requests
+                else:
+                    rec = held.get(key)
+            busy = bool(s.get("is_processing"))
+            used = s.get("ctx_used")
+            if not busy and (not is_num(used) or used == 0) and rec is None:
+                unused.append(sid)   # unused: folds into the group's last line
+                continue
+            st = s.get("state")
+            rec = rec if isinstance(rec, dict) else {}
+            idtxt = f"s{sid}"
+            if replicas and rc:
+                idtxt += "@" + ",".join(str(c) for c in rc)
+            n_ctx = s.get("n_ctx")
+            frac = min(max(0.0, used), n_ctx) / n_ctx \
+                if is_num(used) and is_num(n_ctx) and n_ctx > 0 else 0.0
+            ctx = f"{k4(used)}/{k4(n_ctx)}"
+            # the gutter, the id left-aligned in 4 with one space always after it (a longer replica id
+            # gets a single trailing space rather than running into the state), then the state in 7:
+            # the busy style is activity alone (gen/pre/busy), an idle slot keeps a dim symbol + word
+            gsegs = [(f"┃{tag}", col), (" ", None), (idtxt.ljust(max(4, len(idtxt) + 1)), None)]
+            if busy:
+                # a slot state that is not a string is unknown ("busy"), never a dict key: .get()
+                # would raise TypeError on an unhashable value
+                word = "● " + ({"decoding": "gen", "prefill": "pre"}.get(st, "busy")
+                               if isinstance(st, str) else "busy")
+                gsegs += [(word, "busy"), (" " * (7 - len(word)), None)]
+            else:
+                gsegs += [("○", "dim"), (" idle", None), (" ", None)]
+            # used/ctx right-aligned in 9, then the 8-cell bar in the model's colour
+            gsegs += [(" " * (1 + max(0, 9 - len(ctx))), None), _v(k4(used)), ("/", "dim"),
+                      _v(k4(n_ctx)), (" ", None), (bar_bare(frac, 8), col)]
+            # in/cached: the row's prompt and reused while busy, the record's otherwise; the
+            # cached share green (>= 50%) or orange (below), dashes plain
+            if busy:
+                pt, ru = s.get("prompt_tokens"), s.get("reused")
+            else:
+                pt, ru = rec.get("prompt_tokens"), rec.get("reused")
+            if is_num(pt) and pt > 0 and is_num(ru):   # reused can briefly pass prompt_tokens: cap
+                pct = round(max(0.0, min(100.0, ru / pt * 100)))
+                csegs = [(f"{pct}%".rjust(4), "hit" if pct >= 50 else "miss")]
+            else:
+                csegs = [("   -", None)]
+            gsegs += [(" ", None), _v(k4(pt).rjust(4)), (" in ", "dim")] + csegs
+            # the ttft part and the tail: the record's figures when idle (dashes in every column
+            # when the slot holds context but has no record), the row's when decoding, the read
+            # progress when prefilling, nothing for any other busy state
+            tsegs, tail = [], []
+            if busy and st == "decoding":
+                gen = s.get("generated")
+                tsegs = [(" ttft ", "dim"), _v((slot_ttft(s.get("ttft_s")) or "-").rjust(5))]
+                tail = [_v((f"{max(0, int(gen))}" if is_num(gen) else "-").rjust(5)),
+                        (" tok ", "dim"), _v((slot_rate(s.get("tok_s")) or "-").rjust(5)),
+                        (" tok/s", "dim")]
+            elif not busy:
+                o = rec.get("output_tokens")
+                tsegs = [(" ttft ", "dim"), _v((slot_ttft(rec.get("ttft_s")) or "-").rjust(5))]
+                tail = [_v((f"{max(0, int(o))}" if is_num(o) else "-").rjust(5)),
+                        (" out ", "dim"),
+                        _v((slot_rate(rec.get("decode_tok_s")) or "-").rjust(5)),
+                        (" tok/s", "dim")]
+            elif busy and st == "prefill":
+                tail = [(" read ", "dim"), _v(k4(s.get("prefill_done"))), ("/", "dim"),
+                        _v(k4(s.get("prompt_tokens")))]
+            full = gsegs + tsegs + tail
+            if len(seg_plain(full)) > 80 and tsegs:   # the fit rule: the ttft part goes first
+                full = gsegs + tail
+            add(full)
+        if unused:
+            ids = " ".join(f"s{i}" for i in unused)
+            room = 80 - 3 - len("  · · ·")
+            if len(ids) > room:
+                ids = ids[:room - 1] + "~"
+            add([(f"┃{tag}", col), (" ", None), _v(ids), ("  ", None), ("· · ·", "dim")])
+
+    add([("-" * 72, "dim")])
+    add([("Router view: averages per request since router start. Ctrl+C to exit.", None)])
+    return lines
+
+
+def render_router(eng):
+    """One frame of the router view: fetch everything once -- the data via router_fetch(), the swap
+    history via swap_history() inside a try -- lay it out (layout E) and join it. now = time.time()
+    feeds the header clock and a running swap."""
+    data = router_fetch(eng)
+    history = None
+    try:
+        history = swap_history(swap_events_dir(), 8)
+    except Exception:
+        history = None
+    return "\n".join(ln if "\033" in ln or len(ln) <= 80 else ln[:79] + "~"
+                     for ln in router_lines(data, history=history, now=time.time()))
+
+
 def rediscover():
     """Ask llm-serve (--rediscover) which servers are running now, so a server that stopped and another one
     started in its place shows up without restarting the dashboard: at most every 5 s, and never in --once.
@@ -1714,6 +2492,242 @@ def rediscover():
         ports.append(st if st is not None and PIDS.get(port) in (None, held)
                      else new_target(port, CFG_ENGINE, CFG_AUTO))
     PORTS, PIDS = ports, pids
+
+
+def swap_events_dir(env=None, home=None):
+    """Where Flowtilla writes its daily swaps.YYYY-MM-DD.jsonl files, or None. Order: the
+    FLOWTILLA_EVENTS_DIR environment variable (env defaults to os.environ), else a
+    FLOWTILLA_EVENTS_DIR=<path> line in <home>/.local/state/flowtilla-live/live.env (comment and blank
+    lines ignored, quotes stripped), else <home>/.local/state/flowtilla-live/events when that directory
+    exists. home defaults to Path.home()."""
+    from pathlib import Path
+    if env is None:
+        env = os.environ
+    value = env.get("FLOWTILLA_EVENTS_DIR")
+    if value:
+        return Path(value)
+    home = Path.home() if home is None else Path(home)
+    state = home / ".local" / "state" / "flowtilla-live"
+    try:
+        for line in (state / "live.env").read_text().splitlines():
+            line = line.strip()
+            if not line.startswith("FLOWTILLA_EVENTS_DIR="):
+                continue
+            value = line.split("=", 1)[1].strip().strip("\"'").strip()
+            if value:
+                return Path(value)
+    except OSError:
+        pass
+    default = state / "events"
+    return default if default.is_dir() else None
+
+
+def _swap_epoch(value):
+    """An ISO UTC timestamp like "2026-12-20T03:53:03.495454Z" -> epoch float; a naive timestamp means
+    UTC. Raises on anything else: callers skip the line."""
+    import datetime
+    dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _swap_cards(value):
+    """A cards string like "0" or "0, 1" -> (0,) / (0, 1); anything else -> None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return tuple(int(part) for part in value.split(","))
+    except ValueError:
+        return None
+
+
+def _swap_tail_lines(path, tail=262144):
+    """The last `tail` bytes of a file as lines. When the window starts mid-line the partial first line
+    is dropped, so only whole lines remain."""
+    with open(path, "rb") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        start = max(0, size - tail)
+        partial = False
+        if start:
+            fh.seek(start - 1)
+            partial = fh.read(1) != b"\n"
+        fh.seek(start)
+        if partial:
+            fh.readline()
+        data = fh.read()
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def _swap_file_ops(path):
+    """One swaps file -> its ops, newest first. Every "end" is paired with the most recent open "start"
+    of the same (op, kind, model, replica); an "end" with no open start stands on its own. Only the
+    newest unmatched start survives, running=True, and only when it is the newest op of all and
+    started within 3600 s of the newest line's time in the file; otherwise it is dropped. A line
+    whose op number is lower than the previous line's op means the router restarted: the open
+    starts from before the restart are dropped (they can never end). An op whose kind/model is not
+    a string is dropped, a non-string for and a non-numeric duration_s become None, so no display
+    function ever sees them. Malformed lines are skipped, never raised."""
+    ops, open_starts = [], {}
+    prev_op, newest_at = None, None
+    for line in _swap_tail_lines(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            if not isinstance(rec, dict) or rec.get("event") not in ("start", "end"):
+                continue
+            op_no = rec.get("op")
+            if isinstance(op_no, (int, float)) and not isinstance(op_no, bool):
+                if prev_op is not None and op_no < prev_op:
+                    open_starts.clear()   # router restarted: opens from before it can never end
+                prev_op = op_no
+            at = _swap_epoch(rec["timestamp"])
+            newest_at = at if newest_at is None or at > newest_at else newest_at
+            kind, model = rec.get("kind"), rec.get("model")
+            if not isinstance(kind, str) or not isinstance(model, str):
+                continue   # kind/model must be strings: such an op is dropped
+            key = (rec.get("op"), kind, model, rec.get("replica"))
+            for_model = rec.get("for_model")
+            if not isinstance(for_model, str) or for_model in ("", "-"):
+                for_model = None
+            duration_s = rec.get("duration_s")
+            if not is_num(duration_s):
+                duration_s = None
+            if rec["event"] == "start":
+                cards = _swap_cards(rec.get("cards"))
+                if cards is None:
+                    continue
+                open_starts.setdefault(key, []).append(
+                    {"at": at, "kind": kind, "model": model, "cards": cards, "for": for_model,
+                     "duration_s": None, "result": None, "running": True})
+                continue
+            stack = open_starts.get(key)
+            if stack:
+                swap = stack.pop()
+                swap["duration_s"], swap["result"], swap["running"] = duration_s, rec.get("result"), False
+                ops.append(swap)
+            else:
+                cards = _swap_cards(rec.get("cards"))
+                if cards is None:
+                    continue
+                ops.append({"at": at, "kind": kind, "model": model, "cards": cards, "for": for_model,
+                            "duration_s": duration_s, "result": rec.get("result"),
+                            "running": False})
+        except Exception:
+            continue   # a malformed line says nothing about the swaps: skipped
+    leftover = [swap for stack in open_starts.values() for swap in stack]
+    if leftover:
+        # only the newest open start can still be running, and only when it is the newest op of
+        # all and started within 3600 s of the newest line's time in the file; else drop it
+        candidate = max(leftover, key=lambda swap: swap["at"])
+        newest_op_at = max((swap["at"] for swap in ops), default=None)
+        if ((newest_op_at is None or candidate["at"] >= newest_op_at)
+                and newest_at is not None and newest_at - candidate["at"] <= 3600):
+            ops.append(candidate)
+    ops.sort(key=lambda swap: swap["at"], reverse=True)
+    return ops
+
+
+def swap_history(events_dir, limit=8):
+    """The most recent Flowtilla swap ops in events_dir, newest first, at most `limit` of them. The
+    newest swaps.*.jsonl file is read by name first, and the one before it when that gives fewer than
+    `limit` ops; each file only contributes its last 256 KiB. Never raises: a missing dir, an
+    unreadable file or a malformed line just means fewer ops."""
+    from pathlib import Path
+    try:
+        files = sorted(Path(events_dir).glob("swaps.*.jsonl"), key=lambda f: f.name, reverse=True)
+    except Exception:
+        return []
+    ops = []
+    for path in files:
+        try:
+            ops.extend(_swap_file_ops(path))
+        except Exception:
+            continue
+        if len(ops) >= limit:
+            break
+    return ops[:limit]
+
+
+def swap_replace_of(ops):
+    """The op the newest one re-places, or None: the newest op is an ok load of M onto cards Y, and
+    within the 6 newest ops there is an earlier ok unload of M onto different cards X with both
+    durations known, the load starting within 120 s after the unload ended (the unload ends at
+    at + duration_s), and no load of M and no unload of M on these same cards in between. Shared
+    by swap_history_text() and the router view's swap line, so both spot a re-place the same way."""
+    if not ops:
+        return None
+    swap = ops[0]
+    cards = swap.get("cards") or ()
+    if swap.get("kind") != "load" or swap.get("result") != "ok" or not cards:
+        return None
+    model = swap.get("model") or "?"
+    for prev in ops[1:6]:   # a re-place is matched within the 6 newest ops
+        if prev.get("model") != model:
+            continue
+        if prev.get("kind") == "load":
+            break   # a load of this model between the unload and this load: not a re-place
+        if prev.get("kind") == "unload" and prev.get("cards") == cards:
+            break   # an unload of this model on these same cards in between: a reload, not a re-place
+        if (prev.get("kind") == "unload" and prev.get("result") == "ok" and prev.get("cards") != cards
+                and is_num(prev.get("duration_s")) and is_num(swap.get("duration_s"))
+                and is_num(prev.get("at")) and is_num(swap.get("at"))
+                and 0 <= swap["at"] - (prev["at"] + prev["duration_s"]) <= 120):
+            return prev
+    return None
+
+
+def swap_history_text(ops, now=None, tz=None):
+    """The newest op as one line of at most 55 characters for the dashboard Swap row, or None without
+    ops. A swap still running: "<HH:MM> loading <model> card <c>, <n> s so far". A load that re-places
+    an earlier ok unload of the same model on other cards within the 6 newest ops, with no load of the
+    model between them: "<HH:MM> re-place <M> <X>-><Y>, <n> s". Otherwise:
+    "<HH:MM> <kind> <model> card <c>[ for <for>][, <n> s][ FAILED]". HH:MM is local time unless tz is
+    given; `now` (a datetime or an epoch float) only feeds the running form. Over-long lines drop
+    " for <x>" first, then cut the model name with a trailing "~"."""
+    import datetime
+    if not ops:
+        return None
+    swap = ops[0]
+    at = swap.get("at")
+    if at is None:
+        return None
+    hhmm = datetime.datetime.fromtimestamp(at, tz).strftime("%H:%M")
+    kind = swap.get("kind") or "?"
+    model = swap.get("model") or "?"
+    cards = swap.get("cards") or ()
+    cardstr = ",".join(str(c) for c in cards)
+    words = f"{'cards' if len(cards) != 1 else 'card'} {cardstr}"
+    replace_of = swap_replace_of(ops)
+    if swap.get("running"):
+        if now is None:
+            now = time.time()
+        elif not isinstance(now, (int, float)):
+            now = now.timestamp()
+        text = f"{hhmm} {kind}ing {model} {words}, {round(now - at, 1)} s so far"
+    elif replace_of is not None:
+        total = round(replace_of["duration_s"] + swap["duration_s"], 1)
+        pstr = ",".join(str(c) for c in replace_of["cards"])
+        text = f"{hhmm} re-place {model} {pstr}->{cardstr}, {total} s"
+    else:
+        text = f"{hhmm} {kind} {model} {words}"
+        if swap.get("for"):
+            text += f" for {swap['for']}"
+        if swap.get("duration_s") is not None:
+            text += f", {round(swap['duration_s'], 1)} s"
+        if swap.get("result") != "ok":
+            text += " FAILED"
+    if len(text) > 55 and swap.get("for"):
+        text = text.replace(f" for {swap['for']}", "", 1)
+    if len(text) > 55:
+        room = 55 - (len(text) - len(model))
+        if room >= 2:
+            text = text.replace(model, model[:room - 1] + "~", 1)
+        else:
+            text = text[:54] + "~"
+    return text
 
 
 def frame():
