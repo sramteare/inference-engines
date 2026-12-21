@@ -154,16 +154,47 @@ def expect_state(mid, data, swap=None):
 SYM = {"decode", "prefill", "idle", "loading", "unloading"}   # the filled-dot state words
 
 
+def expect_gpu_cell(mid, data):
+    """The MODE GPU cell for one model, rebuilt from the fixtures: the cards text as before --
+    joined card indices, or first card + "+N" when the joined list is longer than 5 chars --
+    prefixed with the gpu_mode of the model's FIRST /slots row (in list order) whose "resident"
+    equals the model id and whose "gpu_mode" is a non-empty str: "split 0,1". "mode cards" longer
+    than 10 shortens to "mode first+N", and still longer is cut to 10 with the "~" tail; no mode
+    known (no row, an older router's rows without the field, rows that are not dicts, a slots that
+    is not a list) leaves the cards text alone, "-" when no card holds the model."""
+    on = sorted(i for i, c in data["cards"].items() if mid in (c.get("residents") or []))
+    cards = ",".join(str(i) for i in on) if on else "-"
+    if len(cards) > 5:   # a longer card list shows first card + "+N"
+        cards = f"{on[0]}+{len(on) - 1}"
+    slots = data.get("slots")
+    mode = None
+    if isinstance(slots, list):
+        for s in slots:
+            if isinstance(s, dict) and s.get("resident") == mid:
+                gm = s.get("gpu_mode")
+                if isinstance(gm, str) and gm:
+                    mode = gm
+                    break
+    if mode and on:
+        gpu = f"{mode} {cards}"
+        if len(gpu) > 10:
+            gpu = f"{mode} {on[0]}+{len(on) - 1}"
+        if len(gpu) > 10:
+            gpu = cut(gpu, 10)
+    else:
+        gpu = cards
+    return gpu
+
+
 def expect_row(mid, data, swap=None):
-    """The table row the layout-E spec describes for one model, rebuilt here from the fixtures."""
+    """The table row the layout-E spec describes for one model, rebuilt here from the fixtures:
+    the tag plus 1 space, the name cut/ljust 19 plus 1 space, the state cell cut/ljust 10 plus
+    1 space ("○ unloaded" is exactly 10), the MODE GPU cell ljust 10, then BUSY rjust 5 and the
+    rest of the columns exactly as before."""
     tags = expect_tags(data["models"])
     state = expect_state(mid, data, swap)
     state = state if isinstance(state, str) else "-"
     sym = "●" if state in SYM else "○"
-    on = sorted(i for i, c in data["cards"].items() if mid in (c.get("residents") or []))
-    gpu = ",".join(str(i) for i in on) if on else "-"
-    if len(gpu) > 5:   # the GPU column is 5 wide: a longer list shows first card + "+N"
-        gpu = f"{on[0]}+{len(on) - 1}"
     mdl = next(m for m in data["models"] if m["id"] == mid)
     loaded = (mdl.get("status") or {}).get("value") == "loaded"
     blk = data["blocks"].get(mid)
@@ -177,16 +208,16 @@ def expect_row(mid, data, swap=None):
     else:
         prefill = generate = cache = "-"
     reqs = f"{int(blk['totals']['requests'])}" if blk is not None else "-"
-    return (f"[{tags[mid]}] {cut(mid, 20).ljust(20)} {cut(sym + ' ' + state, 12).ljust(12)} "
-            f"{gpu.ljust(5)}{busy.rjust(5)} {prefill.rjust(8)} {generate.rjust(8)} "
-            f"{cache.rjust(5)} {reqs.rjust(5)}")
+    return (f"[{tags[mid]}] {cut(mid, 19).ljust(19)} {cut(sym + ' ' + state, 10).ljust(10)} "
+            f"{expect_gpu_cell(mid, data).ljust(10)}{busy.rjust(5)} {prefill.rjust(8)} "
+            f"{generate.rjust(8)} {cache.rjust(5)} {reqs.rjust(5)}")
 
 
-TABLE_HEADER = ("    " + "MODEL".ljust(21) + "STATE".ljust(13) + "GPU".ljust(5)
+TABLE_HEADER = ("    " + "MODEL".ljust(20) + "STATE".ljust(11) + "MODE GPU".ljust(10)
                 + "BUSY".rjust(5) + " " + "PREFILL".rjust(8) + " " + "GEN".rjust(8) + " "
                 + "CACHE".rjust(5) + " " + "REQS".rjust(5))
 SEP = "-" * 72
-FOOTER = "Router view: averages per request since router start. Ctrl+C to exit."
+FOOTER = "Router view: PREFILL/GEN = per-request avg since router start. Ctrl+C to exit."
 
 
 def expect_header(data, now, port=8000):
@@ -495,6 +526,145 @@ class RouterRowsTest(unittest.TestCase):
         for t in set(tags.values()):
             self.assertEqual(sum(1 for ln in table if ln.startswith(f"[{t}] ")), 1, t)
 
+    # ---- the MODE GPU column (round 6): the gpu_mode of the model's /slots rows with its cards ----
+
+    def test_mode_split_two_cards(self):
+        """CHANGE (round 6): the 5-wide GPU column became a 10-wide MODE GPU column naming how the
+        model sits on its cards. /slots rows with the model's resident and gpu_mode "split", the
+        model on cards 0 and 1: the cell reads "split 0,1", in the row and in the row dict."""
+        self.mod.COLOR_ON = False
+        def m(data):
+            data["cards"][1]["residents"] = list(data["cards"][1]["residents"]) + [QWEN]
+            for s in data["slots"]:
+                if s["resident"] == QWEN:
+                    s["gpu_mode"] = "split"
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["cards"], "0,1")
+        self.assertEqual(by_name[QWEN]["gpu"], "split 0,1")
+        lines = self.mod.router_lines(data, now=NOW)
+        row = next(ln for ln in lines if ln.startswith("[Q] "))
+        self.assertIn("split 0,1", row)
+        self.assertEqual(row, expect_row(QWEN, data))
+
+    def test_mode_pool_two_cards_and_single_one_card(self):
+        """CHANGE (round 6): a model pooled on cards 0 and 1 reads "pool 0,1"; a single-card model
+        whose /slots rows carry gpu_mode "single" reads "single 1" -- the mode before the cards."""
+        self.mod.COLOR_ON = False
+        def m(data):
+            data["cards"][1]["residents"] = list(data["cards"][1]["residents"]) + [QWEN]
+            for s in data["slots"]:
+                if s["resident"] == QWEN:
+                    s["gpu_mode"] = "pool"
+                elif s["resident"] == DEEPSEEK:
+                    s["gpu_mode"] = "single"   # the fixtures already say so; set it explicitly
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["gpu"], "pool 0,1")
+        self.assertEqual(by_name[DEEPSEEK]["gpu"], "single 1")
+        lines = self.mod.router_lines(data, now=NOW)
+        self.assertEqual(next(ln for ln in lines if ln.startswith("[Q] ")),
+                         expect_row(QWEN, data))
+        self.assertEqual(next(ln for ln in lines if ln.startswith("[D] ")),
+                         expect_row(DEEPSEEK, data))
+
+    def test_no_mode_leaves_the_cards_alone(self):
+        """CHANGE (round 6): no mode means the cards text alone, as today -- an older router's
+        /slots rows without the "gpu_mode" field, or no rows for the model at all: "0,1" for a
+        model on cards 0 and 1, "1" for one on card 1, "-" for one no card holds."""
+        def m(data):
+            data["cards"][1]["residents"] = list(data["cards"][1]["residents"]) + [QWEN]
+            for s in data["slots"]:
+                s.pop("gpu_mode", None)
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["gpu"], "0,1")
+        self.assertEqual(by_name[DEEPSEEK]["gpu"], "1")
+        self.assertEqual(by_name[MUSE]["gpu"], "-")   # no card holds it, no /slots row names it
+
+    def test_mode_tensor_four_cards(self):
+        """CHANGE (round 6): four cards shorten the card list to first card + "+N" before the mode
+        is prefixed, so gpu_mode "tensor" reads "tensor 0+3" -- exactly the 10-column cell -- and
+        the row stays within 80 columns."""
+        self.mod.COLOR_ON = False
+        def m(data):
+            for idx in (2, 3):   # two more cards, both holding qwen
+                data["cards"][idx] = {"reserved_by": None, "residents": [QWEN], "free_mib": 1}
+            data["cards"][0]["residents"] = [QWEN]
+            data["cards"][1]["residents"] = [DEEPSEEK, QWEN]
+            for s in data["slots"]:
+                if s["resident"] == QWEN:
+                    s["gpu_mode"] = "tensor"
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["gpu"], "tensor 0+3")
+        lines = self.mod.router_lines(data, now=NOW)
+        row = next(ln for ln in lines if ln.startswith("[Q] "))
+        self.assertIn("tensor 0+3", row)
+        self.assertLessEqual(len(row), 80)
+        self.assertEqual(row, expect_row(QWEN, data))
+
+    def test_malformed_slots_fall_back_to_the_cards(self):
+        """CHANGE (round 6): the MODE GPU cell never raises on malformed /slots data: a slots that
+        is not a list, rows that are strings or not dicts, a gpu_mode that is not a non-empty
+        string (5, "", None) all leave the cards text alone -- "0", "1", "-" -- in the rows and in
+        the rendered lines, which stay within 80."""
+        cases = [None, 5, "split", {}, {"resident": QWEN, "gpu_mode": "split"},
+                 ["split 0,1", None, 5],
+                 [{"resident": QWEN, "gpu_mode": 5}],
+                 [{"resident": QWEN, "gpu_mode": ""}],
+                 [{"resident": QWEN, "gpu_mode": None}],
+                 [{"resident": QWEN}, {"resident": DEEPSEEK}],
+                 [{"gpu_mode": "split"}]]
+        for bad in cases:
+            data = build_data()
+            data["slots"] = bad
+            rows = {r["name"]: r for r in self.mod.router_rows(data)}   # must not raise
+            self.assertEqual(rows[QWEN]["gpu"], "0", repr(bad))
+            self.assertEqual(rows[DEEPSEEK]["gpu"], "1", repr(bad))
+            self.assertEqual(rows[MUSE]["gpu"], "-", repr(bad))
+            lines = self.mod.router_lines(data, now=NOW)   # must not raise
+            for ln in lines:
+                self.assertLessEqual(len(ln), 80, (repr(bad), ln))
+
+    def test_mode_takes_the_first_row_that_names_the_model(self):
+        """CHANGE (round 6): the mode is the gpu_mode of the FIRST /slots row (in list order) whose
+        "resident" equals the model id and whose "gpu_mode" is a non-empty string: a row of another
+        model, and a row of this model without a usable gpu_mode, never name it."""
+        def m(data):
+            data["slots"] = [
+                {"resident": DEEPSEEK, "gpu_mode": "tensor"},      # another model's row, first
+                {"resident": QWEN, "gpu_mode": 5},                 # this model, no usable mode
+                {"resident": QWEN, "gpu_mode": ""},                # this model, an empty mode
+                {"resident": QWEN, "gpu_mode": "peer"},            # the first usable one
+            ]
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["gpu"], "peer 0")
+        self.assertEqual(by_name[DEEPSEEK]["gpu"], "tensor 1")
+        self.assertEqual(by_name[MUSE]["gpu"], "-")
+
+    def test_mode_cell_cuts_when_it_still_does_not_fit(self):
+        """CHANGE (round 6): the MODE GPU cell is 10 wide. Cards "10,11" with gpu_mode "tensor"
+        would read "tensor 10,11" (12 chars): the first-card + "+N" form brings it to
+        "tensor 10+1" (11), still over, so the "~" cut takes it to "tensor 10~"."""
+        def m(data):
+            data["cards"] = {10: {"reserved_by": None, "residents": [QWEN], "free_mib": 1},
+                             11: {"reserved_by": None, "residents": [QWEN], "free_mib": 1}}
+            for s in data["slots"]:
+                if s["resident"] == QWEN:
+                    s["gpu_mode"] = "tensor"
+        data = build_data()
+        m(data)
+        by_name = {r["name"]: r for r in self.mod.router_rows(data)}
+        self.assertEqual(by_name[QWEN]["gpu"], "tensor 10~")
+        self.assertEqual(len(by_name[QWEN]["gpu"]), 10)
+
 
 class RouterTagsTest(unittest.TestCase):
     def setUp(self):
@@ -593,35 +763,38 @@ class RouterLinesTest(unittest.TestCase):
         self.assertIn(TABLE_HEADER, self.lines)
         hi = self.lines.index(TABLE_HEADER)
         rows = self.lines[hi + 1:hi + 1 + len(MODELS)]
-        self.assertEqual([r[:25].strip() for r in rows],
+        self.assertEqual([r[:24].strip() for r in rows],
                          [f"[Q] {QWEN}".strip(), f"[D] {DEEPSEEK}", f"[M] {MUSE}"])
         for mid in MODELS:
             self.assertIn(expect_row(mid, self.data), rows, mid)
 
     def test_table_numbers_right_aligned(self):
         """CHANGE 3: BUSY, PREFILL, GEN, CACHE, REQS right-aligned in their columns, the headings
-        right-aligned over them; MODEL, STATE, GPU stay left; the rows stay within 80."""
+        right-aligned over them; MODEL, STATE, MODE GPU stay left; the rows stay within 80. The
+        MODE GPU column is 10 wide between STATE and the figure fields (round 6)."""
         self.assertIn(TABLE_HEADER, self.lines)
         hi = self.lines.index(TABLE_HEADER)
         rows = self.lines[hi + 1:hi + 1 + len(MODELS)]
-        self.assertEqual(TABLE_HEADER[43:48], " BUSY")     # the headings sit right-aligned over
-        self.assertEqual(TABLE_HEADER[49:57], " PREFILL")  # the 5/8/8/5/5-column figure fields
-        self.assertEqual(TABLE_HEADER[58:66], "     GEN")
-        self.assertEqual(TABLE_HEADER[67:72], "CACHE")
-        self.assertEqual(TABLE_HEADER[73:78], " REQS")
+        self.assertEqual(TABLE_HEADER[45:50], " BUSY")     # the headings sit right-aligned over
+        self.assertEqual(TABLE_HEADER[51:59], " PREFILL")  # the 5/8/8/5/5-column figure fields
+        self.assertEqual(TABLE_HEADER[60:68], "     GEN")
+        self.assertEqual(TABLE_HEADER[69:74], "CACHE")
+        self.assertEqual(TABLE_HEADER[75:80], " REQS")
         tags = expect_tags(self.data["models"])
         for row in rows:   # the rows come in display order, not MODELS order
             mid = next(m for m in MODELS if row[1] == tags[m])
             self.assertEqual(row, expect_row(mid, self.data), mid)
             self.assertLessEqual(len(row), 80)
-            self.assertTrue(row[4:24].startswith(mid[:20]), mid)   # MODEL stays left-aligned
-            for edge in (47, 56, 65, 71, 77):   # every figure reaches its column's right edge
+            self.assertTrue(row[4:23].startswith(mid[:19]), mid)   # MODEL stays left-aligned
+            for edge in (49, 58, 67, 73, 79):   # every figure reaches its column's right edge
                 self.assertNotEqual(row[edge], " ", (mid, edge))
 
     def test_gpu_column_truncates_many_cards(self):
         """CHANGE (round 4, fix 7): a model on many cards overflowed the row -- its card list ran
-        past the GPU column and the "~" cut took the tail off (REQS was lost). The GPU column is 5
-        wide now and a list longer than 5 chars shows its first card plus "+N": four cards read 0+3."""
+        past the column and the "~" cut took the tail off (REQS was lost). The card list shows its
+        first card plus "+N" when the joined list is longer than 5 chars: four cards read 0+3, and
+        inside the 10-wide MODE GPU column (round 6) with the model's gpu_mode they read
+        "single 0+3"."""
         def m(data):
             for idx in (2, 3):   # two more cards, both holding qwen
                 data["cards"][idx] = {"reserved_by": None, "residents": [QWEN], "free_mib": 1}
@@ -645,6 +818,22 @@ class RouterLinesTest(unittest.TestCase):
     def test_footer(self):
         self.assertEqual(self.lines[-1], FOOTER)
         self.assertTrue(self.lines[-1].endswith("Ctrl+C to exit."))
+
+    def test_header_is_the_target_header_and_every_line_fits(self):
+        """CHANGE (round 6): the MODE GPU column re-lays the table -- "MODE GPU" ljust 10 between
+        STATE and the figure columns -- and the header is exactly the target header of the spec;
+        every table line and the footer stay within 80 columns."""
+        self.mod.COLOR_ON = False
+        target = ("    MODEL               STATE      MODE GPU   BUSY  PREFILL      GEN CACHE  REQS")
+        self.assertEqual(TABLE_HEADER, target)
+        lines = self.mod.router_lines(self.data, now=NOW)
+        self.assertIn(target, lines)
+        hi = lines.index(target)
+        table = [ln for ln in lines[hi + 1:] if ln.startswith("[")]   # the model rows
+        self.assertEqual(len(table), len(MODELS))
+        for ln in (lines[hi], *table, lines[-1]):
+            self.assertLessEqual(len(ln), 80, ln)
+        self.assertEqual(lines[-1], FOOTER)
 
     def test_separators(self):
         self.assertEqual(self.lines.count(SEP), 2)   # one before the slot groups, one before the footer
@@ -702,7 +891,9 @@ class RouterSwapTest(unittest.TestCase):
         by_name = {r["name"]: r for r in self.mod.router_rows(data)}
         self.assertEqual(by_name[MUSE]["state"], "unloading")   # swap.from unloading
         hi = lines.index(TABLE_HEADER)
-        self.assertIn("● unloading", lines[hi + 3])          # muse is the third row
+        # muse is the third row; the state cell is cut/ljust 10 now (round 6), so the 11-char
+        # "● unloading" shows cut: "● unloadi~"
+        self.assertIn("● unloadi~", lines[hi + 3])
 
     def test_swap_target_keeps_its_own_state_while_unloading(self):
         """CHANGE (round 4, fix 12): the swap target reads "loading" only while swap.phase is
