@@ -1852,11 +1852,27 @@ def router_fetch(eng):
             "cards": server_cards(), "blocks": blocks, "slots": slots}
 
 
+def router_gpu_mode(slots, name):
+    """The gpu_mode of the first /slots row (in list order) whose "resident" is the model and whose
+    "gpu_mode" is a non-empty string -- one of "single", "split", "peer", "tensor", "pool" -- or
+    None: an older router's rows without the field, rows that are not dicts, a gpu_mode that is not
+    a string, and a slots that is not a list all name no mode."""
+    if not isinstance(slots, list):
+        return None
+    for s in slots:
+        if isinstance(s, dict) and s.get("resident") == name:
+            gm = s.get("gpu_mode")
+            if isinstance(gm, str) and gm:
+                return gm
+    return None
+
+
 def router_rows(data):
     """One row per configured model, in display order: the loaded models first in the order of the card
     they first sit on, then the rest in /v1/models order. Every figure comes from that model's own block;
     a model whose block is missing or not a dict shows "-" in its figure columns, never another model's.
-    Returns [{name, state, cards, busy, queue, prefill, generate, reqs, cache}, ...]."""
+    Returns [{name, state, cards, gpu, busy, queue, prefill, generate, reqs, cache}, ...]: "gpu" is the
+    MODE GPU cell, the model's gpu_mode with its cards ("split 0,1"), the cards text alone without one."""
     metrics = data.get("metrics")
     metrics = metrics if isinstance(metrics, dict) else {}
     models = data.get("models")
@@ -1865,6 +1881,7 @@ def router_rows(data):
     cards = cards if isinstance(cards, dict) else {}
     blocks = data.get("blocks")
     blocks = blocks if isinstance(blocks, dict) else {}
+    slots = data.get("slots")   # not a list -> no row names a mode for any model
     swap = metrics.get("swap")
     swap = swap if isinstance(swap, dict) else None
 
@@ -1919,8 +1936,20 @@ def router_rows(data):
 
         idxs = cards_on(name)
         card_col = ",".join(str(i) for i in idxs) if idxs else "-"
-        if len(card_col) > 5:   # the GPU column is 5 wide: a longer list shows first card + "+N"
+        if len(card_col) > 5:   # a longer card list shows first card + "+N"
             card_col = f"{idxs[0]}+{len(idxs) - 1}"
+        # the MODE GPU cell: the model's gpu_mode with its cards -- "split 0,1" -- shortened to
+        # first card + "+N" and then cut to 10 when that still does not fit; the cards text alone
+        # when no /slots row names a mode, "-" when no card holds the model
+        mode = router_gpu_mode(slots, name)
+        if mode and idxs:
+            gpu = f"{mode} {card_col}"
+            if len(gpu) > 10:
+                gpu = f"{mode} {idxs[0]}+{len(idxs) - 1}"
+            if len(gpu) > 10:
+                gpu = _cut(gpu, 10)
+        else:
+            gpu = card_col
 
         sl = live.get("slots")
         sl = sl if isinstance(sl, dict) else {}
@@ -1966,8 +1995,8 @@ def router_rows(data):
             cache_pct = None
 
         entries.append((loaded, idxs[0] if idxs else None, v1i,
-                        {"name": name, "state": state, "cards": card_col, "busy": busy,
-                         "queue": queue, "prefill": prefill, "generate": generate,
+                        {"name": name, "state": state, "cards": card_col, "gpu": gpu,
+                         "busy": busy, "queue": queue, "prefill": prefill, "generate": generate,
                          "reqs": reqs, "cache": cache, "cache_pct": cache_pct,
                          "loaded": loaded, "act": act_n, "tot": tot_n, "qnum": qnum}))
 
@@ -2143,8 +2172,8 @@ def router_lines(data, history=None, now=None):
     add(hsegs)
 
     # the model table: one row per configured model, every figure the model's own; the figure
-    # columns right-aligned with their headings over them, MODEL/STATE/GPU left-aligned
-    add([("    ", None), ("MODEL".ljust(21) + "STATE".ljust(13) + "GPU".ljust(5)
+    # columns right-aligned with their headings over them, MODEL/STATE/MODE GPU left-aligned
+    add([("    ", None), ("MODEL".ljust(20) + "STATE".ljust(11) + "MODE GPU".ljust(10)
           + "BUSY".rjust(5) + " " + "PREFILL".rjust(8) + " " + "GEN".rjust(8) + " "
           + "CACHE".rjust(5) + " " + "REQS".rjust(5), "dim")])
     for r in rows:
@@ -2153,15 +2182,15 @@ def router_lines(data, history=None, now=None):
         sym = "●" if state in ("decode", "prefill", "idle", "loading", "unloading") else "○"
         pct = r.get("cache_pct")
         cache_style = ("hit" if pct >= 50 else "miss") if pct is not None else None
-        cell = _cut(f"{sym} {state}", 12).ljust(12)
+        cell = _cut(f"{sym} {state}", 10).ljust(10)
         # the busy style is activity alone: loading/unloading/decode/prefill keep it, every other
         # state (idle, unloaded, asleep, ...) gets a dim symbol and a plain word
         csegs = ([(cell, "busy")] if state in ("decode", "prefill", "loading", "unloading")
                  else [(cell[0], "dim"), (cell[1:], None)])
         add([(f"[{tags.get(name, '?')}]", f"tag:{colors[name]}" if name in colors else None),
-             (" ", None), (_cut(name, 20).ljust(20), None), (" ", None),
+             (" ", None), (_cut(name, 19).ljust(19), None), (" ", None),
              *csegs, (" ", None),
-             (_v(r["cards"].ljust(5))),
+             (_v(r["gpu"].ljust(10))),
              (_v(r["busy"].rjust(5))), (" ", None),
              (_v(r["prefill"].rjust(8))), (" ", None),
              (_v(r["generate"].rjust(8))), (" ", None),
@@ -2437,7 +2466,7 @@ def router_lines(data, history=None, now=None):
             add([(f"┃{tag}", col), (" ", None), _v(ids), ("  ", None), ("· · ·", "dim")])
 
     add([("-" * 72, "dim")])
-    add([("Router view: averages per request since router start. Ctrl+C to exit.", None)])
+    add([("Router view: PREFILL/GEN = per-request avg since router start. Ctrl+C to exit.", None)])
     return lines
 
 
